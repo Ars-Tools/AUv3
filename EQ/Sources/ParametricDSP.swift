@@ -93,11 +93,11 @@ public struct ParametricBand: Identifiable, Equatable, Sendable {
 
     public static func defaultFiveBands() -> [ParametricBand] {
         [
-            ParametricBand(id: 0, isEnabled: false, shape: .highPass, frequencyHz: 35.0, gainDB: 0.0, q: 0.7071),
-            ParametricBand(id: 1, isEnabled: true, shape: .lowShelf, frequencyHz: 110.0, gainDB: 0.0, q: 0.75),
-            ParametricBand(id: 2, isEnabled: true, shape: .peaking, frequencyHz: 650.0, gainDB: 0.0, q: 1.10),
-            ParametricBand(id: 3, isEnabled: true, shape: .peaking, frequencyHz: 2_800.0, gainDB: 0.0, q: 1.20),
-            ParametricBand(id: 4, isEnabled: true, shape: .highShelf, frequencyHz: 8_500.0, gainDB: 0.0, q: 0.75),
+            ParametricBand(id: 0, isEnabled: true, shape: .lowShelf, frequencyHz: 65.0, gainDB: 0.0, q: 0.75),
+            ParametricBand(id: 1, isEnabled: true, shape: .peaking, frequencyHz: 220.0, gainDB: 0.0, q: 1.00),
+            ParametricBand(id: 2, isEnabled: true, shape: .peaking, frequencyHz: 850.0, gainDB: 0.0, q: 1.10),
+            ParametricBand(id: 3, isEnabled: true, shape: .peaking, frequencyHz: 3_000.0, gainDB: 0.0, q: 1.20),
+            ParametricBand(id: 4, isEnabled: true, shape: .highShelf, frequencyHz: 9_000.0, gainDB: 0.0, q: 0.75),
         ]
     }
 }
@@ -169,7 +169,7 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
                 name: "Band \(idx) On",
                 unit: .boolean,
                 range: 0...1,
-                defaultValue: b.id == 0 ? 0 : 1
+                defaultValue: b.isEnabled ? 1 : 0
             ))
             list.append(ParameterDescriptor(
                 id: "band\(idx).shape",

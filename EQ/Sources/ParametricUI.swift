@@ -11,10 +11,18 @@ import SwiftUI
 
 public struct ParametricEQView: View {
     @Bindable public var eq: ParametricEQ
-    @State private var selectedBandIndex: Int = 2
+    public var plotMinHeight: CGFloat
+    public var plotMaxHeight: CGFloat
+    @State private var selectedBandIndex: Int = 0
 
-    public init(eq: ParametricEQ) {
+    public init(
+        eq: ParametricEQ,
+        plotMinHeight: CGFloat = 128,
+        plotMaxHeight: CGFloat = 220
+    ) {
         self.eq = eq
+        self.plotMinHeight = plotMinHeight
+        self.plotMaxHeight = plotMaxHeight
     }
 
     private func role(for idx: Int) -> AccentRole {
@@ -48,6 +56,7 @@ public struct ParametricEQView: View {
                                     frequencyHz: b.frequencyHz,
                                     gainDB: b.shape.usesGainDB ? b.gainDB : 0.0,
                                     isEnabled: b.isEnabled,
+                                    isSelected: safeIdx == b.id,
                                     accentRole: role(for: b.id)
                                 )
                             }
@@ -55,19 +64,24 @@ public struct ParametricEQView: View {
                         set: { updated in
                             for u in updated {
                                 if let i = eq.bands.firstIndex(where: { $0.id == u.id }) {
+                                    eq.bands[i].isEnabled = u.isEnabled
                                     eq.bands[i].frequencyHz = max(20.0, min(20_000.0, u.frequencyHz))
                                     if eq.bands[i].shape.usesGainDB {
                                         eq.bands[i].gainDB = max(-24.0, min(24.0, u.gainDB))
                                     }
-                                    selectedBandIndex = i
                                 }
                             }
                         }
                     ),
                     dbRange: -18.0...18.0,
-                    freqRange: 20.0...20_000.0
+                    freqRange: 20.0...20_000.0,
+                    onSelectHandle: { idx in
+                        if eq.bands.indices.contains(idx) {
+                            selectedBandIndex = idx
+                        }
+                    }
                 )
-                .frame(minHeight: 118, maxHeight: 170)
+                .frame(minHeight: plotMinHeight, maxHeight: plotMaxHeight)
 
                 // Band Selector Strip + Focused Band Hardware Knobs
                 HStack(spacing: 10) {
@@ -104,6 +118,7 @@ public struct ParametricEQView: View {
                                 .frame(width: 96)
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                     }
 
                     Spacer(minLength: 4)
