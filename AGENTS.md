@@ -1,0 +1,32 @@
+---
+description: Modular effector architecture, MUTE/vDSP_biquadmD DSP rules, and MUIE theme separation invariants for AUv3.
+---
+
+# AUv3 Agent Handoff & Engineering Rules
+
+## 1. Modular Target Design & Unprefixed Naming
+- Keep targets granular (`<TargetName>/{Sources,Tests}`), with **no `AUv3` prefix on type names**:
+  - `Effector` (`AUv3.Effector`) — `EffectProcessor`, `ParameterDescriptor`, `MultiChannelBiquadEngine`, `BiquadResponse`, `EffectChain`, `EffectHeaderBar`
+  - `EQ` (`AUv3.EQ`) — `ParametricEQ`, `ParametricEQView`, `GraphicEQ`, `GraphicEQView`
+  - `Dynamics` (`AUv3.Dynamics`) — `Compressor`, `CompressorView`
+  - `Modulation` (`AUv3.Modulation`) — `Chorus`, `ChorusView`, `Flanger`, `FlangerView`, `Phaser`, `PhaserView`
+  - `Space` (`AUv3.Space`) — `StereoDelay`, `StereoDelayView`, `Reverb`, `ReverbView`
+
+## 2. Core Engineering Invariants
+1. **`MUTE` + `vDSP_biquadmD` Filter Foundation**:
+   - Design all biquad sections with `MUTE.FSP.Model.Biquad` (`LPF`, `HPF`, `BPF`, `BSF`, `APF`, `LSF`, `HSF`, `PEQ`, where `ω₀ = f / sampleRate` in `[0 .. 0.5]`) and execute multi-channel filtering via `Accelerate.vDSP_biquadmD` (`MultiChannelBiquadEngine`).
+   - Always pass `.define("ACCELERATE_NEW_LAPACK")` and `.define("ACCELERATE_LAPACK_ILP64")` in `cSettings`.
+2. **Real-Time Audio Safety (`1..N` Channels)**:
+   - Pre-allocate all `vDSP_biquadm_SetupD` objects, delay rings, and `Float64` conversion buffers inside `prepare(sampleRate:maxChannels:maxFrames:)`.
+   - `process(channels:frameCount:)` must be **100% allocation-free, lock-free, and multi-channel (`1..N`) safe**. Use double-buffered parameter/coefficient snapshots swapped via `Synchronization.Atomic`.
+3. **MIDI-Agnostic Parameter Source Assignment**:
+   - Effectors must **never** parse or depend on MIDI directly. Expose parameters via `parameterDescriptors`, `setParameterValue(_:for:)`, `assign(source:to:)` (`Combine.Publisher<Double, Never>`), and `makeAUParameterGroup(baseAddress:)`.
+   - Note: Do not depend on `MUTE.ASP` until the Swift 6.4 compiler crash on noncopyable `AVAudioConverter` in `ASP/Sources/IO+Buffer.swift` is resolved; use `MUTE.DSP`, `MUTE.ESP`, and `MUTE.FSP`.
+4. **Layout in `AUv3`, Visual Decoration in Host App (`MUIE`)**:
+   - Define control layout and interaction inside `*UI.swift` using `MUIE` (`Panel`, `Knob`, `Controls.Slider`, `TabButton`, `PushButton`, `MenuLabel`, `SignalMeter`, `BodePlotView`), reading all colors, fonts, and corner radii from `@Environment(\.instrumentTheme)`. Never hardcode instrument-specific colors, and keep all UI text strictly in English.
+
+## 3. Verification Commands
+```bash
+swift test --package-path /Users/Kota/Sites/Ars/AUv3
+```
+*(In sandboxed agent sessions, pass `--disable-sandbox --scratch-path /tmp/auv3_build`.)*
