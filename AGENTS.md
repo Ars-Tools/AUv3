@@ -20,7 +20,7 @@ description: Modular effector architecture, MUTE/vDSP_biquadmD DSP rules, and MU
    - Pre-allocate all `vDSP_biquadm_SetupD` objects, delay rings, and `Float64` conversion buffers inside `prepare(sampleRate:maxChannels:maxFrames:)`.
    - `process(channels:frameCount:)` must be **100% allocation-free, lock-free, and multi-channel (`1..N`) safe**. Use double-buffered parameter/coefficient snapshots swapped via `Synchronization.Atomic`.
 3. **MIDI-Agnostic Parameter Source Assignment**:
-   - Effectors must **never** parse or depend on MIDI directly. Expose parameters via `parameterDescriptors`, `setParameterValue(_:for:)`, `assign(source:to:)` (`Combine.Publisher<Double, Never>`), and `makeAUParameterGroup(baseAddress:)`.
+   - Effectors must **never** parse or depend on MIDI directly. Expose parameters via `parameterDescriptors`, `setParameterValue(_:for:)`, `assign(source:to:)` (`MUCE.Signal<Double>`), and `makeAUParameterGroup(baseAddress:)`.
    - Note: Do not depend on `MUTE.ASP` until the Swift 6.4 compiler crash on noncopyable `AVAudioConverter` in `ASP/Sources/IO+Buffer.swift` is resolved; use `MUTE.DSP`, `MUTE.ESP`, and `MUTE.FSP`.
 4. **Layout in `AUv3`, Visual Decoration in Host App (`MUIE`)**:
    - Define control layout and interaction inside `*UI.swift` using `MUIE` (`Panel`, `Knob`, `Controls.Slider`, `TabButton`, `PushButton`, `MenuLabel`, `SignalMeter`, `BodePlotView`), reading all colors, fonts, and corner radii from `@Environment(\.instrumentTheme)`. Never hardcode instrument-specific colors, and keep all UI text strictly in English.

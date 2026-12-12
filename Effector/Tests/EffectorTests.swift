@@ -3,13 +3,15 @@
 //  AUv3 EffectorTests — Numerical DSP, Multi-Channel Injection, Parameter Source & UI Verification
 //
 
+import ASP
 import AudioToolbox
-import Combine
+import Controls
 import Dynamics
 import EQ
 import Effector
 import Foundation
 import Modulation
+import Signal
 import Space
 import Style
 import SwiftUI
@@ -170,14 +172,18 @@ struct EffectorTests {
     @MainActor
     func parameterSourceAndOffscreenUIRendering() {
         let chorus = Chorus()
-        let macroSource = PassthroughSubject<Double, Never>()
+        let macroSource = Relay<Double>()
         let cancellable = chorus.assign(source: macroSource, to: "mix")
         macroSource.send(68.5)
         #expect(abs(chorus.mixPercent - 68.5) < 1.0e-6)
-        _ = cancellable
+        cancellable.cancel()
 
         let group = chorus.makeAUParameterGroup(baseAddress: 2_000)
         let tree = AUParameterTree.createTree(withChildren: [group])
+        let store = AUParameterStore(parameterTree: tree)
+        let mixSlot = store.slot(forAddress: 2_007, defaultValue: 50.0)
+        let bridgedKnob = Knob(slot: mixSlot)
+        _ = bridgedKnob
         #expect(tree.parameter(withAddress: 2_000) != nil) // bypass
         #expect(tree.parameter(withAddress: 2_007) != nil) // mix
         #expect(chorus.handleAUParameter(address: 2_007, value: 42.0, baseAddress: 2_000))

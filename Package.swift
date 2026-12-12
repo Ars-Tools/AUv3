@@ -24,13 +24,16 @@ let package = Package(
         .library(name: "AUv3.Space", targets: ["Space"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ars-tools/mute.git", branch: "release"),
-        .package(url: "https://github.com/ars-tools/muie.git", branch: "release"),
+        .package(url: "https://github.com/ars-tools/muce.git", branch: "release"),
+        .package(url: "https://github.com/ars-tools/mute.git", branch: "experimental"),
+        .package(url: "https://github.com/ars-tools/muie.git", branch: "experimental"),
     ],
     targets: [
         .target(
             name: "Effector",
             dependencies: [
+                .product(name: "MUCE.Signal", package: "muce"),
+                .product(name: "MUTE.ASP", package: "mute"),
                 .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUTE.FSP", package: "mute"),
                 .product(name: "MUIE.Style", package: "muie"),
@@ -97,7 +100,13 @@ let package = Package(
         ),
         .testTarget(
             name: "EffectorTests",
-            dependencies: ["Effector", "EQ", "Dynamics", "Modulation", "Space"],
+            dependencies: [
+                "Effector", "EQ", "Dynamics", "Modulation", "Space",
+                .product(name: "MUCE.Signal", package: "muce"),
+                .product(name: "MUTE.ASP", package: "mute"),
+                .product(name: "MUIE.Controls", package: "muie"),
+                .product(name: "MUIE.Style", package: "muie"),
+            ],
             path: "Effector/Tests",
             cSettings: commonCSettings,
             swiftSettings: commonSwiftSettings

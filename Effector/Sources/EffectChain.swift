@@ -101,7 +101,7 @@ public final class EffectChain: @unchecked Sendable {
     public func process(audioBufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
         guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-        let maxCh = min(16, abl.count)
+        let maxCh = abl.count
         guard maxCh > 0 else { return }
         withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Float>.self, capacity: maxCh) { ptrs in
             var valid = 0

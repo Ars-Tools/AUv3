@@ -3,12 +3,15 @@
 //  AUv3.Effector — Shared Real-Time AUv3 Signal-Path Injection & Arbitrary Parameter Assignment Core
 //
 
+@_exported import ASP
 import AudioToolbox
-@preconcurrency import Combine
 import CoreMedia
 import DSP
 import Foundation
+@_exported import Signal
 import Style
+
+extension ASP.AUParameterSlot: @retroactive Style.ParameterSlot {}
 
 // MARK: - MIDI-Agnostic Parameter Descriptor & Source Binding
 
@@ -111,12 +114,12 @@ public extension EffectProcessor {
         }
     }
 
-    /// Direct in-place `AudioBufferList` injection inside `AUAudioUnit.internalRenderBlock` (mono, stereo, or surround `1..16ch`).
+    /// Direct in-place `AudioBufferList` injection inside `AUAudioUnit.internalRenderBlock` (mono, stereo, or arbitrary N-channel surround).
     @inlinable
     func process(audioBufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
         guard !isBypassed, frameCount > 0 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-        let maxCh = min(16, abl.count)
+        let maxCh = abl.count
         guard maxCh > 0 else { return }
 
         withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Float>.self, capacity: maxCh) { ptrs in
@@ -202,11 +205,12 @@ public extension EffectProcessor {
         return true
     }
 
-    /// Assign any arbitrary external parameter source (`Publisher<Double, Never>`, macro, LFO, or envelope) without MIDI coupling.
-    func assign<P: Publisher>(
-        source: P,
+    /// Assign any arbitrary external parameter source (`MUCE.Signal<Double>`, `AUParameter`, macro, LFO, or envelope) without MIDI coupling.
+    @discardableResult
+    func assign<S: Signal>(
+        source: S,
         to parameterID: String
-    ) -> AnyCancellable where P.Output == Double, P.Failure == Never {
+    ) -> any CancellableToken where S.Element == Double {
         source.sink { [weak self] newValue in
             self?.setParameterValue(newValue, for: parameterID)
         }
