@@ -5,6 +5,7 @@
 
 @_exported import ASP
 import AudioToolbox
+import CoreAudio
 import CoreMedia
 import DSP
 import Foundation

@@ -6,6 +6,7 @@
 import Accelerate
 import AudioToolbox
 import Controls
+import CoreAudio
 import Foundation
 import Observation
 import Panels
