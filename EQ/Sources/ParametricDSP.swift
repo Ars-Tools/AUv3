@@ -133,7 +133,7 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
         let initialBands = bands.isEmpty ? ParametricBand.defaultFiveBands() : bands
         self.bands = initialBands
         self.sampleRate = max(8_000.0, sampleRate)
-        self.engine = MultiChannelBiquadEngine(stages: initialBands.count, sampleRate: sampleRate)
+        self.engine = MultiChannelBiquadEngine(stages: initialBands.count, sampleRate: sampleRate, transitionSeconds: 0.005)
         pushCoefficients()
     }
 

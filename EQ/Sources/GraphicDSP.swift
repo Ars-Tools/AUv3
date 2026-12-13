@@ -57,7 +57,7 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
     public init(sampleRate: Double = 48_000.0) {
         self.bandGainsDB = Array(repeating: 0.0, count: Self.iso10FrequenciesHz.count)
         self.sampleRate = max(8_000.0, sampleRate)
-        self.engine = MultiChannelBiquadEngine(stages: Self.iso10FrequenciesHz.count, sampleRate: sampleRate)
+        self.engine = MultiChannelBiquadEngine(stages: Self.iso10FrequenciesHz.count, sampleRate: sampleRate, transitionSeconds: 0.005)
         pushCoefficients()
     }
 

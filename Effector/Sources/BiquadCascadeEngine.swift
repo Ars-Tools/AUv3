@@ -8,6 +8,7 @@ import FSP
 import Foundation
 import Synchronization
 import simd
+import os
 
 // MARK: - Analytic Biquad Cascade Frequency Response (`MUTE.FSP.Model.Biquad`)
 
@@ -79,26 +80,30 @@ public final class MultiChannelBiquadEngine: @unchecked Sendable {
 
     private var setup: vDSP_biquadm_SetupD?
 
-    // Double-buffered normalized coefficients: [slot 0 | slot 1], each of length `5 * stages * maxChannels`
-    // Layout required by `vDSP_biquadm_CreateSetupD` / `vDSP_biquadm_SetCoefficientsDoubleD`:
-    // For each stage s in 0..<stages, for each channel c in 0..<maxChannels: [b0, b1, b2, a1, a2]
-    // Wait: Let's verify Apple's exact `vDSP_biquadm` coefficient layout!
-    // In Apple's Accelerate documentation & MUTE `Filter+SOS.swift` lines 280-283:
-    // `vDSP_biquadm_SetCoefficientsDoubleD(setup, coeffs, startStage, startChannel, numStages, numChannels)`
-    // When setting 1 channel at a time (`numChannels = 1`, `numStages = stages`), `coeffs` is simply `5 * stages` contiguous doubles `[b0, b1, b2, a1, a2]`!
-    private var coeffSlot0: [Double]
-    private var coeffSlot1: [Double]
-    private let activeSlotAndGen = Atomic<Int>(0) // low bit = slot (0 or 1), upper bits = generation counter
-    private var writerLock = os_unfair_lock_s()
-    private var appliedGen: Int = -1
+    private static let renderSlotMask = 1
+    private static let pendingFlag = 2
+    private let publication = Atomic<Int>(0)
+    private let writerLock = OSAllocatedUnfairLock()
+    private var coefficients: UnsafeMutableBufferPointer<Double>
+    private var started = false
+    private let transitionSeconds: Double
+    private var nextSetup: vDSP_biquadm_SetupD?
+    private var fadeWeights: [Double] = []
+    private var fadeRemaining = 0
+    private var fadeScratch: UnsafeMutableBufferPointer<Double>?
+    private var fadePtrs: [UnsafeMutablePointer<Double>] = []
+    private var transitionFrames = 0
+    private var currentGain: Float = 1
+    private var targetGain: Float = 1
+    private var gainRemaining = 0
     private let resetRequested = Atomic<Bool>(false)
 
     // Pre-allocated audio-thread scratch storage (`maxChannels * maxFrames` Float64 + pointer tables)
-    private var channelScratch64: [Double]
+    private var channelScratch64: UnsafeMutableBufferPointer<Double>
     private var inPtrs: [UnsafePointer<Double>]
     private var outPtrs: [UnsafeMutablePointer<Double>]
 
-    public init(stages: Int, sampleRate: Double = 48_000.0, maxChannels: Int = 8, maxFrames: Int = 4096) {
+    public init(stages: Int, sampleRate: Double = 48_000.0, maxChannels: Int = 8, maxFrames: Int = 4096, transitionSeconds: Double = 0) {
         let s = max(1, stages)
         let ch = max(1, maxChannels)
         let fr = max(64, maxFrames)
@@ -107,29 +112,21 @@ public final class MultiChannelBiquadEngine: @unchecked Sendable {
         self.maxFrames = fr
         self.sampleRate = max(8_000.0, sampleRate)
 
-        var unityStage: [Double] = []
-        unityStage.reserveCapacity(5 * s)
-        for _ in 0..<s {
-            unityStage.append(contentsOf: [1.0, 0.0, 0.0, 0.0, 0.0])
-        }
-        self.coeffSlot0 = unityStage
-        self.coeffSlot1 = unityStage
-        self.channelScratch64 = [Double](repeating: 0.0, count: ch * fr)
-
-        var initialTable: [Double] = []
-        initialTable.reserveCapacity(5 * s * ch)
-        for _ in 0..<(s * ch) {
-            initialTable.append(contentsOf: [1.0, 0.0, 0.0, 0.0, 0.0])
-        }
-        self.setup = vDSP_biquadm_CreateSetupD(initialTable, vDSP_Length(s), vDSP_Length(ch))
-
-        // Dummy valid pointers overwritten in-place inside `process` without heap allocation
-        let base = self.channelScratch64.withUnsafeMutableBufferPointer { $0.baseAddress! }
-        self.inPtrs = [UnsafePointer<Double>](repeating: UnsafePointer(base), count: ch)
-        self.outPtrs = [UnsafeMutablePointer<Double>](repeating: base, count: ch)
+        self.transitionSeconds = transitionSeconds.isFinite ? max(0, min(1, transitionSeconds)) : 0
+        self.coefficients = .allocate(capacity: 10 * s)
+        self.coefficients.initialize(repeating: 0)
+        for index in stride(from: 0, to: 10 * s, by: 5) { coefficients[index] = 1 }
+        self.channelScratch64 = .allocate(capacity: ch * fr)
+        self.inPtrs = []
+        self.outPtrs = []
+        prepare(sampleRate: sampleRate, maxChannels: ch, maxFrames: fr)
     }
 
     deinit {
+        channelScratch64.deallocate()
+        fadeScratch?.deallocate()
+        coefficients.deallocate()
+        if let nextSetup { vDSP_biquadm_DestroySetupD(nextSetup) }
         if let setup {
             vDSP_biquadm_DestroySetupD(setup)
         }
@@ -142,42 +139,46 @@ public final class MultiChannelBiquadEngine: @unchecked Sendable {
         let fr = max(64, newFrames)
         self.sampleRate = max(8_000.0, newSR)
 
-        if s != stages || ch > maxChannels || setup == nil {
-            if let old = setup {
-                vDSP_biquadm_DestroySetupD(old)
+        started = false
+        gainRemaining = 0
+        transitionFrames = Int((sampleRate * transitionSeconds).rounded())
+        fadeRemaining = 0
+        fadeWeights = (0..<transitionFrames).map { frame in
+            let fraction = Double(frame) / Double(max(1, transitionFrames - 1))
+            return fraction * fraction * (3 - 2 * fraction)
+        }
+        if s != stages || ch != maxChannels || setup == nil {
+            if let setup { vDSP_biquadm_DestroySetupD(setup) }
+            if stages != s {
+                coefficients.deallocate()
+                coefficients = .allocate(capacity: 10 * s)
+                coefficients.initialize(repeating: 0)
+                for index in stride(from: 0, to: 10 * s, by: 5) { coefficients[index] = 1 }
+                publication.store(0, ordering: .relaxed)
             }
             stages = s
             maxChannels = ch
-            var initTable: [Double] = []
-            initTable.reserveCapacity(5 * s * ch)
-            for _ in 0..<(s * ch) {
-                initTable.append(contentsOf: [1.0, 0.0, 0.0, 0.0, 0.0])
-            }
-            setup = vDSP_biquadm_CreateSetupD(initTable, vDSP_Length(s), vDSP_Length(ch))
-
-            var unity: [Double] = []
-            unity.reserveCapacity(5 * s)
-            for _ in 0..<s {
-                unity.append(contentsOf: [1.0, 0.0, 0.0, 0.0, 0.0])
-            }
-            os_unfair_lock_lock(&writerLock)
-            coeffSlot0 = unity
-            coeffSlot1 = unity
-            os_unfair_lock_unlock(&writerLock)
-            appliedGen = -1
+            let table = [Double](repeating: 0, count: 5 * s * ch)
+            setup = vDSP_biquadm_CreateSetupD(table, vDSP_Length(s), vDSP_Length(ch))
+            if let nextSetup { vDSP_biquadm_DestroySetupD(nextSetup) }
+            nextSetup = transitionFrames > 0 ? vDSP_biquadm_CreateSetupD(table, vDSP_Length(s), vDSP_Length(ch)) : nil
         }
-
-        if ch * fr > channelScratch64.count {
-            maxFrames = fr
-            channelScratch64 = [Double](repeating: 0.0, count: ch * fr)
-        } else {
-            maxFrames = max(maxFrames, fr)
+        maxFrames = fr
+        let capacity = maxChannels * maxFrames
+        if channelScratch64.count < capacity {
+            channelScratch64.deallocate()
+            channelScratch64 = .allocate(capacity: capacity)
         }
-
-        let base = channelScratch64.withUnsafeMutableBufferPointer { $0.baseAddress! }
-        if inPtrs.count != maxChannels {
-            inPtrs = [UnsafePointer<Double>](repeating: UnsafePointer(base), count: maxChannels)
-            outPtrs = [UnsafeMutablePointer<Double>](repeating: base, count: maxChannels)
+        let base = channelScratch64.baseAddress!
+        outPtrs = (0..<maxChannels).map { base.advanced(by: $0 * maxFrames) }
+        inPtrs = outPtrs.map { UnsafePointer($0) }
+        if nextSetup != nil {
+            if (fadeScratch?.count ?? 0) < capacity {
+                fadeScratch?.deallocate()
+                fadeScratch = .allocate(capacity: capacity)
+            }
+            let fadeBase = fadeScratch!.baseAddress!
+            fadePtrs = (0..<maxChannels).map { fadeBase.advanced(by: $0 * maxFrames) }
         }
     }
 
@@ -187,54 +188,73 @@ public final class MultiChannelBiquadEngine: @unchecked Sendable {
 
     /// Stage new `MUTE.FSP.Model.Biquad` sections from any UI/control thread without blocking the audio thread.
     public func updateSections(_ sections: [Model.Biquad]) {
-        os_unfair_lock_lock(&writerLock)
-        let current = activeSlotAndGen.load(ordering: .acquiring)
-        let curSlot = current & 1
-        let curGen = current >> 1
-        let nextSlot = 1 - curSlot
-
-        let writeCount = min(stages, sections.count)
-        if nextSlot == 0 {
-            for idx in 0..<stages {
-                let base = idx * 5
-                if idx < writeCount {
-                    let norm = sections[idx].normalized
-                    coeffSlot0[base + 0] = norm[0]
-                    coeffSlot0[base + 1] = norm[1]
-                    coeffSlot0[base + 2] = norm[2]
-                    coeffSlot0[base + 3] = norm[3]
-                    coeffSlot0[base + 4] = norm[4]
+        writerLock.withLock {
+            let previous = publication.bitwiseAnd(Self.renderSlotMask, ordering: .acquiringAndReleasing).oldValue
+            let renderSlot = previous & Self.renderSlotMask
+            let destination = coefficients.baseAddress!.advanced(by: (1 - renderSlot) * stages * 5)
+            for stage in 0..<stages {
+                let row = destination.advanced(by: 5 * stage)
+                if stage < sections.count {
+                    let values = sections[stage].normalized
+                    for index in 0..<5 { row[index] = values[index] }
                 } else {
-                    coeffSlot0[base + 0] = 1.0
-                    coeffSlot0[base + 1] = 0.0
-                    coeffSlot0[base + 2] = 0.0
-                    coeffSlot0[base + 3] = 0.0
-                    coeffSlot0[base + 4] = 0.0
+                    row[0] = 1
+                    for index in 1..<5 { row[index] = 0 }
                 }
             }
+            publication.store(renderSlot | Self.pendingFlag, ordering: .releasing)
+        }
+    }
+
+    private func consumeSections(_ setup: vDSP_biquadm_SetupD) {
+        guard fadeRemaining == 0 else { return }
+        let state = publication.load(ordering: .acquiring)
+        let current = state & Self.renderSlotMask
+        var slot = current
+        if state & Self.pendingFlag != 0 {
+            let next = 1 - current
+            if publication.compareExchange(expected: state, desired: next, ordering: .acquiringAndReleasing).exchanged {
+                slot = next
+            } else if started {
+                return
+            }
+        } else if started {
+            return
+        }
+        let source = coefficients.baseAddress!.advanced(by: slot * stages * 5)
+        let destination: vDSP_biquadm_SetupD
+        if started, let nextSetup {
+            destination = nextSetup
+            vDSP_biquadm_CopyStateD(nextSetup, setup)
+            fadeRemaining = transitionFrames
         } else {
-            for idx in 0..<stages {
-                let base = idx * 5
-                if idx < writeCount {
-                    let norm = sections[idx].normalized
-                    coeffSlot1[base + 0] = norm[0]
-                    coeffSlot1[base + 1] = norm[1]
-                    coeffSlot1[base + 2] = norm[2]
-                    coeffSlot1[base + 3] = norm[3]
-                    coeffSlot1[base + 4] = norm[4]
-                } else {
-                    coeffSlot1[base + 0] = 1.0
-                    coeffSlot1[base + 1] = 0.0
-                    coeffSlot1[base + 2] = 0.0
-                    coeffSlot1[base + 3] = 0.0
-                    coeffSlot1[base + 4] = 0.0
-                }
+            destination = setup
+        }
+        for channel in 0..<maxChannels {
+            vDSP_biquadm_SetCoefficientsDoubleD(destination, source, 0, vDSP_Length(channel), vDSP_Length(stages), 1)
+        }
+    }
+
+    private func filter(_ active: vDSP_biquadm_SetupD, channels: Int, frames: Int) {
+        guard fadeRemaining > 0, let nextSetup else {
+            vDSP_biquadmD(active, &inPtrs, 1, &outPtrs, 1, vDSP_Length(frames))
+            return
+        }
+        vDSP_biquadmD(nextSetup, &inPtrs, 1, &fadePtrs, 1, vDSP_Length(frames))
+        vDSP_biquadmD(active, &inPtrs, 1, &outPtrs, 1, vDSP_Length(frames))
+        let offset = transitionFrames - fadeRemaining
+        for channel in 0..<channels {
+            let previous = outPtrs[channel]
+            let incoming = fadePtrs[channel]
+            for frame in 0..<frames {
+                previous[frame] += fadeWeights[offset + frame] * (incoming[frame] - previous[frame])
             }
         }
-
-        let nextPacked = ((curGen &+ 1) << 1) | nextSlot
-        activeSlotAndGen.store(nextPacked, ordering: .releasing)
-        os_unfair_lock_unlock(&writerLock)
+        fadeRemaining -= frames
+        if fadeRemaining == 0 {
+            self.setup = nextSetup
+            self.nextSetup = active
+        }
     }
 
     /// Lock-free, zero-allocation in-place multi-channel filtering on `Float32` buffers using `vDSP_biquadmD`.
@@ -248,65 +268,55 @@ public final class MultiChannelBiquadEngine: @unchecked Sendable {
 
         if resetRequested.exchange(false, ordering: .acquiringAndReleasing) {
             vDSP_biquadm_ResetStateD(setup)
+            started = false
+            fadeRemaining = 0
         }
-
-        let packed = activeSlotAndGen.load(ordering: .acquiring)
-        let gen = packed >> 1
-        let slot = packed & 1
-        if gen != appliedGen {
-            appliedGen = gen
-            let stageLen = vDSP_Length(stages)
-            if slot == 0 {
-                coeffSlot0.withUnsafeBufferPointer { buf in
-                    guard let ptr = buf.baseAddress else { return }
-                    for ch in 0..<maxChannels {
-                        vDSP_biquadm_SetCoefficientsDoubleD(setup, ptr, 0, vDSP_Length(ch), stageLen, 1)
-                    }
-                }
-            } else {
-                coeffSlot1.withUnsafeBufferPointer { buf in
-                    guard let ptr = buf.baseAddress else { return }
-                    for ch in 0..<maxChannels {
-                        vDSP_biquadm_SetCoefficientsDoubleD(setup, ptr, 0, vDSP_Length(ch), stageLen, 1)
-                    }
-                }
-            }
+        consumeSections(setup)
+        if !started || transitionFrames == 0 {
+            currentGain = outputGainLinear
+            targetGain = outputGainLinear
+            gainRemaining = 0
+        } else if targetGain != outputGainLinear {
+            targetGain = outputGainLinear
+            gainRemaining = transitionFrames
         }
+        started = true
 
         // Process in chunks of `maxFrames` so even unexpectedly large offline render blocks never allocate
         var processed = 0
-        channelScratch64.withUnsafeMutableBufferPointer { scratch in
-            guard let scratchBase = scratch.baseAddress else { return }
-            while processed < frameCount {
-                let chunk = min(maxFrames, frameCount - processed)
-                for ch in 0..<chCount {
-                    let src32 = channels[ch].advanced(by: processed)
-                    let dst64 = scratchBase.advanced(by: ch * maxFrames)
-                    vDSP_vspdp(src32, 1, dst64, 1, vDSP_Length(chunk))
-                    inPtrs[ch] = UnsafePointer(dst64)
-                    outPtrs[ch] = dst64
-                }
-                // Fill unused channels in `vDSP_biquadmD` setup with safe pointer to channel 0 scratch or set active filters
-                for ch in chCount..<maxChannels {
-                    let unused = scratchBase.advanced(by: ch * maxFrames)
-                    vDSP_vclrD(unused, 1, vDSP_Length(chunk))
-                    inPtrs[ch] = UnsafePointer(unused)
-                    outPtrs[ch] = unused
-                }
-
-                vDSP_biquadmD(setup, &inPtrs, 1, &outPtrs, 1, vDSP_Length(chunk))
-
-                var gain = outputGainLinear
-                for ch in 0..<chCount {
-                    let src64 = scratchBase.advanced(by: ch * maxFrames)
-                    let dst32 = channels[ch].advanced(by: processed)
-                    vDSP_vdpsp(src64, 1, dst32, 1, vDSP_Length(chunk))
-                    if abs(gain - 1.0) > 1.0e-6 {
-                        vDSP_vsmul(dst32, 1, &gain, dst32, 1, vDSP_Length(chunk))
-                    }
-                }
-                processed += chunk
+        while processed < frameCount {
+            var chunk = min(maxFrames, frameCount - processed)
+            if gainRemaining > 0 { chunk = min(chunk, gainRemaining) }
+            if fadeRemaining > 0 { chunk = min(chunk, fadeRemaining) }
+            for ch in 0..<chCount {
+                let src32 = channels[ch].advanced(by: processed)
+                let dst64 = outPtrs[ch]
+                vDSP_vspdp(src32, 1, dst64, 1, vDSP_Length(chunk))
             }
+            for ch in chCount..<maxChannels {
+                let unused = outPtrs[ch]
+                vDSP_vclrD(unused, 1, vDSP_Length(chunk))
+            }
+
+            filter(self.setup!, channels: chCount, frames: chunk)
+
+            var slope = gainRemaining > 0 ? (targetGain - currentGain) / Float(gainRemaining) : 0
+            for channel in 0..<chCount {
+                let source = outPtrs[channel]
+                let destination = channels[channel].advanced(by: processed)
+                vDSP_vdpsp(source, 1, destination, 1, vDSP_Length(chunk))
+                var gain = currentGain
+                if gainRemaining > 0 {
+                    vDSP_vrampmul(destination, 1, &gain, &slope, destination, 1, vDSP_Length(chunk))
+                } else if gain != 1 {
+                    vDSP_vsmul(destination, 1, &gain, destination, 1, vDSP_Length(chunk))
+                }
+            }
+            if gainRemaining > 0 {
+                gainRemaining -= chunk
+                currentGain = gainRemaining == 0 ? targetGain : currentGain + slope * Float(chunk)
+            }
+            processed += chunk
         }
     }
 }

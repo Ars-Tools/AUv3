@@ -62,15 +62,16 @@ public struct ParametricEQView: View {
                             }
                         },
                         set: { updated in
-                            for u in updated {
-                                if let i = eq.bands.firstIndex(where: { $0.id == u.id }) {
-                                    eq.bands[i].isEnabled = u.isEnabled
-                                    eq.bands[i].frequencyHz = max(20.0, min(20_000.0, u.frequencyHz))
-                                    if eq.bands[i].shape.usesGainDB {
-                                        eq.bands[i].gainDB = max(-24.0, min(24.0, u.gainDB))
-                                    }
+                            var bands = eq.bands
+                            for handle in updated {
+                                guard let index = bands.firstIndex(where: { $0.id == handle.id }) else { continue }
+                                bands[index].isEnabled = handle.isEnabled
+                                bands[index].frequencyHz = max(20, min(20_000, handle.frequencyHz))
+                                if bands[index].shape.usesGainDB {
+                                    bands[index].gainDB = max(-24, min(24, handle.gainDB))
                                 }
                             }
+                            if bands != eq.bands { eq.bands = bands }
                         }
                     ),
                     dbRange: -18.0...18.0,
