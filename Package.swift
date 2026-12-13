@@ -17,6 +17,7 @@ let package = Package(
         .macOS(.v27),
     ],
     products: [
+        .library(name: "AUv3.Stage", targets: ["Stage"]),
         .library(name: "AUv3.Effector", targets: ["Effector"]),
         .library(name: "AUv3.EQ", targets: ["EQ"]),
         .library(name: "AUv3.Dynamics", targets: ["Dynamics"]),
@@ -24,11 +25,30 @@ let package = Package(
         .library(name: "AUv3.Space", targets: ["Space"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/ars-tools/muge.git", branch: "experimental"),
         .package(url: "https://github.com/ars-tools/muce.git", branch: "release"),
         .package(url: "https://github.com/ars-tools/mute.git", branch: "experimental"),
         .package(url: "https://github.com/ars-tools/muie.git", branch: "experimental"),
     ],
     targets: [
+        .target(
+            name: "Stage",
+            dependencies: [
+                "Effector", "EQ", "Dynamics",
+                .product(name: "MUTE.PSP", package: "mute"),
+                .product(name: "MUGE.Viewport", package: "muge"),
+                .product(name: "MUIE.Style", package: "muie"),
+                .product(name: "MUIE.Controls", package: "muie"),
+                .product(name: "MUIE.Panels", package: "muie"),
+            ],
+            path: "Stage/Sources",
+            cSettings: commonCSettings,
+            swiftSettings: commonSwiftSettings
+        ),
+        .testTarget(
+            name: "StageTests", dependencies: ["Stage", .product(name: "MUTE.PSP", package: "mute")], path: "Stage/Tests",
+            cSettings: commonCSettings, swiftSettings: commonSwiftSettings
+        ),
         .target(
             name: "Effector",
             dependencies: [

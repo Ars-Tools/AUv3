@@ -1,0 +1,148 @@
+import PSP
+import Controls
+import Panels
+import Style
+import SwiftUI
+
+/// Floor-relative geometry for the plan and the 3D stage, in metres.
+public struct StageLayout: Equatable, Sendable {
+    public let center: SIMD3<Double>
+    public let footprints: [CGRect]
+    public init(center: SIMD3<Double>, footprints: [CGRect] = []) {
+        self.center = center
+        self.footprints = footprints
+    }
+}
+
+public struct RoomPanel: View {
+    @Environment(\.instrumentTheme) private var theme
+    @Binding private var draft: RoomDesign
+    private let applied: RoomDesign
+    private let layout: StageLayout
+    private let microphones: [SIMD3<Double>]
+    private let apply: (RoomDesign) -> Void
+    private let close: () -> Void
+
+    public init(draft: Binding<RoomDesign>, applied: RoomDesign, layout: StageLayout,
+                microphones: [SIMD3<Double>], apply: @escaping (RoomDesign) -> Void, close: @escaping () -> Void) {
+        _draft = draft
+        self.applied = applied
+        self.layout = layout
+        self.microphones = microphones
+        self.apply = apply
+        self.close = close
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Room").font(.system(size: 18, weight: .semibold, design: theme.surface.headerFontDesign))
+                Spacer()
+                Menu {
+                    ForEach(RoomDesign.presets.indices, id: \.self) { i in
+                        let preset = RoomDesign.presets[i]
+                        Button(preset.name) { apply(preset.design) }
+                    }
+                } label: {
+                    MenuLabel(draft.name).frame(width: 164)
+                }.buttonStyle(.plain)
+                PushButton("", icon: "xmark") {
+                    draft = applied
+                    close()
+                }.accessibilityLabel("Close room")
+            }
+            if draft.enabled {
+                ViewThatFits(in: .vertical) {
+                    settings.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { settings }
+                }
+                HStack {
+                    PushButton("Anechoic") { apply(.init()) }
+                    Spacer()
+                    PushButton("Apply", icon: "checkmark") { apply(draft) }
+                        .disabled(draft == applied)
+                }
+            } else {
+                Text("Room reflections are off. Select a room to hear the piano in a space.")
+                    .font(.system(.callout, design: theme.surface.labelFontDesign)).foregroundStyle(theme.surface.secondaryText).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .foregroundStyle(theme.surface.primaryText)
+        .padding(14)
+        .background(theme.surface.panelBottom, in: RoundedRectangle(cornerRadius: theme.surface.panelCornerRadius))
+        .overlay(RoundedRectangle(cornerRadius: theme.surface.panelCornerRadius).strokeBorder(theme.surface.borderHairline.opacity(0.6)))
+    }
+
+    private var settings: some View {
+        let r = draft
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 14) {
+                RoomPlan(room: r, microphones: microphones, layout: layout)
+                    .frame(width: 116, height: 86)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Estimated RT60").font(.system(.callout, design: theme.surface.labelFontDesign)).foregroundStyle(theme.surface.secondaryText)
+                    Text(String(format: "%.2f s", r.decaySeconds))
+                        .font(.system(size: 24, weight: .medium, design: theme.surface.readoutFontDesign))
+                        .foregroundStyle(theme.surface.highlightBright)
+                    Text(String(format: "%.0f m³", r.width * r.length * r.height)).font(.system(.callout, design: theme.surface.labelFontDesign))
+                }.monospacedDigit()
+            }
+            dimension("Width", $draft.width, 5...36)
+            dimension("Length", $draft.length, 5...48)
+            dimension("Height", $draft.height, 2.6...24)
+            Divider()
+            Text("Surface absorption").font(.system(.headline, design: theme.surface.headerFontDesign))
+            surface("Walls", $draft.walls)
+            surface("Floor", $draft.floor)
+            surface("Ceiling", $draft.ceiling)
+            Controls.Slider(title: "Air", value: $draft.air, range: 0...0.05,
+                            valueText: String(format: "%.3f dB/m", r.air))
+        }
+    }
+
+    private func dimension(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
+        Controls.Slider(title: title, value: value, range: range, valueText: String(format: "%.1f m", value.wrappedValue))
+    }
+
+    private func surface(_ title: String, _ value: Binding<Double>) -> some View {
+        HStack(spacing: 6) {
+            Controls.Slider(title: title, value: value, range: 0.03...0.98,
+                            valueText: String(format: "%.0f%%", value.wrappedValue * 100))
+            Menu {
+                Button("Stone · 4%") { value.wrappedValue = 0.04 }
+                Button("Wood · 12%") { value.wrappedValue = 0.12 }
+                Button("Curtain · 45%") { value.wrappedValue = 0.45 }
+                Button("Acoustic panel · 80%") { value.wrappedValue = 0.8 }
+            } label: { Image(systemName: "square.stack.3d.up") }
+                .buttonStyle(.plain).accessibilityLabel("Choose \(title) material")
+        }
+    }
+}
+
+private struct RoomPlan: View {
+    @Environment(\.instrumentTheme) private var theme
+    let room: RoomDesign
+    let microphones: [SIMD3<Double>]
+    let layout: StageLayout
+
+    var body: some View {
+        Canvas { context, size in
+            let scale = min((size.width - 8) / room.width, (size.height - 8) / room.length)
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            let w = scale * room.width, l = scale * room.length
+            let outline = Path(CGRect(x: -w/2, y: -l/2, width: w, height: l))
+            context.fill(outline, with: .color(theme.surface.panelTop))
+            context.stroke(outline, with: .color(theme.surface.borderHairline), lineWidth: 1.5)
+            for rect in layout.footprints {
+                let bounds = CGRect(x: (rect.minX - layout.center.x) * scale,
+                                    y: (layout.center.y - rect.maxY) * scale,
+                                    width: rect.width * scale, height: rect.height * scale)
+                context.fill(Path(bounds), with: .color(theme.surface.primaryAccent))
+            }
+            for m in microphones {
+                let dot = CGRect(x: (m.x - layout.center.x) * scale - 2, y: (layout.center.y - m.y) * scale - 2, width: 4, height: 4)
+                context.fill(Path(ellipseIn: dot), with: .color(theme.surface.secondaryAccent))
+            }
+        }.background(theme.surface.recessedWell, in: RoundedRectangle(cornerRadius: theme.surface.controlCornerRadius))
+    }
+}

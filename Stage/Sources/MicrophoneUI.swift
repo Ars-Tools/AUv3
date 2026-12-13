@@ -1,0 +1,109 @@
+import Controls
+import Dynamics
+import EQ
+import Panels
+import Style
+import SwiftUI
+
+public struct MicrophoneChannelView: View {
+    @Environment(\.instrumentTheme) private var theme
+    private let rack: MicrophoneRack
+    private let count, selected, revision: Int
+    private let patterns: [Double]
+    private let inspect: (Int) -> Void
+    private let beginEdit, close: () -> Void
+    private let setPattern: (Double) -> Void
+    private let recordEdit: ([SingleEffectState], Int) -> Void
+
+    public init(rack: MicrophoneRack, count: Int, selected: Int, revision: Int, patterns: [Double],
+                inspect: @escaping (Int) -> Void, beginEdit: @escaping () -> Void,
+                setPattern: @escaping (Double) -> Void, recordEdit: @escaping ([SingleEffectState], Int) -> Void,
+                close: @escaping () -> Void) {
+        self.rack = rack
+        self.count = min(max(1, count), rack.strips.count)
+        self.selected = selected
+        self.revision = revision
+        self.patterns = patterns
+        self.inspect = inspect
+        self.beginEdit = beginEdit
+        self.setPattern = setPattern
+        self.recordEdit = recordEdit
+        self.close = close
+    }
+
+    @State private var compressorSelected = false
+    @State private var lastEdit: ContinuousClock.Instant?
+
+    public var body: some View {
+        let i = min(count - 1, max(0, selected))
+        let strip = rack.strips[rack.linked ? 0 : i]
+        let focused = patterns.indices.contains(i) && patterns[i] > 0.5
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(0..<count, id: \.self) { index in
+                        Button(mic(index)) { inspect(index) }
+                    }
+                } label: { MenuLabel(mic(i)).frame(width: 96) }.buttonStyle(.plain)
+                if count > 1 {
+                    TabButton(title: "Link Processing", isSelected: rack.linked) {
+                        beginEdit()
+                        rack.setLinked(!rack.linked, from: i)
+                    }.help("Link gain, EQ and compression using the selected microphone")
+                }
+                TabButton(title: "Bypass All", isSelected: rack.bypassed) {
+                    beginEdit()
+                    rack.bypassed.toggle()
+                }
+                Spacer()
+                PushButton("Stage", icon: "xmark") { close() }
+            }
+            HStack(spacing: 12) {
+                Controls.Slider(title: "Gain", value: Bindable(strip).gainDB, range: -36...12,
+                                valueText: String(format: "%+.1f dB", strip.gainDB),
+                                onBeginEdit: { beginEdit() })
+                Menu {
+                    Button("Omni") { setPattern(0) }
+                    Button("Cardioid") { setPattern(1) }
+                } label: {
+                    MenuLabel(focused ? "Room · Cardioid" : "Room · Omni").frame(width: 160)
+                }.buttonStyle(.plain).help("Pickup of room reflections at the selected mic, aimed at the source")
+                TabButton(title: "EQ", isSelected: !compressorSelected) { compressorSelected = false }
+                TabButton(title: "Comp", isSelected: compressorSelected) { compressorSelected = true }
+            }
+            ViewThatFits(in: .vertical) {
+                controls(strip).fixedSize(horizontal: false, vertical: true)
+                ScrollView { controls(strip) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onChange(of: strip.capture()) { previous, _ in
+                let now = ContinuousClock.now
+                if lastEdit.map({ $0.duration(to: now) > .milliseconds(400) }) ?? true {
+                    recordEdit(previous, rack.linked ? 0 : i)
+                }
+                lastEdit = now
+            }
+            .id(ObjectIdentifier(strip))
+            .id(rack.linked)
+            .id(revision)
+            .onChange(of: i) { lastEdit = nil }
+            .onChange(of: revision) { lastEdit = nil }
+            .onChange(of: rack.linked) { lastEdit = nil }
+        }
+        .padding(16)
+        .foregroundStyle(theme.surface.primaryText)
+        .background(theme.surface.canvasBackground)
+    }
+
+    @ViewBuilder private func controls(_ strip: MicrophoneStrip) -> some View {
+        if compressorSelected {
+            CompressorView(compressor: strip.compressor)
+        } else {
+            ParametricEQView(eq: strip.eq, plotMinHeight: 148, plotMaxHeight: 206)
+        }
+    }
+
+    private func mic(_ i: Int) -> String {
+        count == 2 ? (i == 0 ? "Mic L" : "Mic R") : "Mic \(i + 1)"
+    }
+}
