@@ -1,6 +1,6 @@
 //
 //  ParametricDSP.swift
-//  AUv3.EQ — Multi-Band Parametric Equalizer (`MUTE.FSP.Model.Biquad` + `vDSP_biquadmD`)
+//  AUv3.EQ — Multi-Band Parametric Equalizer (MUTE.FSP + MUTE.KSP)
 //
 
 import AudioToolbox
@@ -126,14 +126,14 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
 
     @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
     @ObservationIgnored private let outputGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
-    @ObservationIgnored private let engine: MultiChannelBiquadEngine
+    @ObservationIgnored private var engine: EQFilterBank
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
 
     public init(bands: [ParametricBand] = ParametricBand.defaultFiveBands(), sampleRate: Double = 48_000.0) {
         let initialBands = bands.isEmpty ? ParametricBand.defaultFiveBands() : bands
         self.bands = initialBands
         self.sampleRate = max(8_000.0, sampleRate)
-        self.engine = MultiChannelBiquadEngine(stages: initialBands.count, sampleRate: sampleRate, transitionSeconds: 0.005)
+        self.engine = EQFilterBank(stages: initialBands.count, sampleRate: self.sampleRate)
         pushCoefficients()
     }
 
@@ -262,7 +262,7 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
         self.sampleRate = max(8_000.0, sampleRate)
-        engine.prepare(stages: bands.count, sampleRate: self.sampleRate, maxChannels: maxChannels, maxFrames: maxFrames)
+        engine = EQFilterBank(stages: bands.count, sampleRate: self.sampleRate, maxChannels: maxChannels, maxFrames: maxFrames)
         pushCoefficients()
     }
 

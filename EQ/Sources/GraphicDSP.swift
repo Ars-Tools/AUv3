@@ -1,6 +1,6 @@
 //
 //  GraphicDSP.swift
-//  AUv3.EQ — 10-Band ISO Octave Graphic Equalizer (`MUTE.FSP.Model.Biquad` + `vDSP_biquadmD`)
+//  AUv3.EQ — 10-Band ISO Octave Graphic Equalizer (MUTE.FSP + MUTE.KSP)
 //
 
 import AudioToolbox
@@ -51,13 +51,13 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
 
     @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
     @ObservationIgnored private let outputGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
-    @ObservationIgnored private let engine: MultiChannelBiquadEngine
+    @ObservationIgnored private var engine: EQFilterBank
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
 
     public init(sampleRate: Double = 48_000.0) {
         self.bandGainsDB = Array(repeating: 0.0, count: Self.iso10FrequenciesHz.count)
         self.sampleRate = max(8_000.0, sampleRate)
-        self.engine = MultiChannelBiquadEngine(stages: Self.iso10FrequenciesHz.count, sampleRate: sampleRate, transitionSeconds: 0.005)
+        self.engine = EQFilterBank(stages: Self.iso10FrequenciesHz.count, sampleRate: self.sampleRate)
         pushCoefficients()
     }
 
@@ -133,7 +133,8 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
         self.sampleRate = max(8_000.0, sampleRate)
-        engine.prepare(stages: Self.iso10FrequenciesHz.count, sampleRate: self.sampleRate, maxChannels: maxChannels, maxFrames: maxFrames)
+        engine = EQFilterBank(stages: Self.iso10FrequenciesHz.count, sampleRate: self.sampleRate,
+                              maxChannels: maxChannels, maxFrames: maxFrames)
         pushCoefficients()
     }
 

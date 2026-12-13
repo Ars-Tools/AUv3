@@ -15,6 +15,43 @@ struct EQTransitionTests {
         return samples
     }
 
+    @Test("Band changes take effect on the first sample of the next render")
+    func immediateBandUpdates() {
+        for (effect, id) in [(ParametricEQ() as any EffectProcessor, "band5.gain"),
+                             (GraphicEQ() as any EffectProcessor, "band.9")] {
+            effect.prepare(sampleRate: 48_000, maxChannels: 1, maxFrames: 128)
+            _ = render(effect, [0])
+            effect.setParameterValue(12, for: id)
+            let first = render(effect, [0.1])
+            #expect(first[0] > 0.12)
+
+            effect.setParameterValue(0, for: id)
+            #expect(render(effect, [0, 0]) == [0, 0])
+            effect.setParameterValue(-12, for: id)
+            let next = render(effect, [0.1])
+            #expect(next[0] < 0.09)
+        }
+    }
+
+    @Test("Hard bypass passes dry audio and freezes the filter state")
+    func bypass() {
+        for (effect, id) in [(ParametricEQ() as any EffectProcessor, "band3.gain"),
+                             (GraphicEQ() as any EffectProcessor, "band.5")] {
+            effect.prepare(sampleRate: 48_000, maxChannels: 1, maxFrames: 13)
+            effect.setParameterValue(12, for: id)
+            let tail = [Float](repeating: 0, count: 128)
+            let reference = render(effect, [0.5] + tail)
+            #expect(reference.dropFirst().contains { abs($0) > 0.001 })
+            effect.reset()
+            _ = render(effect, [0.5])
+            effect.isBypassed = true
+            let dry = [Float](repeating: -0.25, count: 77)
+            #expect(render(effect, dry) == dry)
+            effect.isBypassed = false
+            #expect(render(effect, tail) == Array(reference.dropFirst()))
+        }
+    }
+
     @Test("Moving EQ bands converge across short blocks and preserve independent channels")
     func rapidEdits() {
         let filter = ParametricEQ()
@@ -50,7 +87,7 @@ struct EQTransitionTests {
         #expect(abs(settled - 0.199526) < 0.001)
     }
 
-    @Test("EQ changes keep a sustained signal continuous and settle to the requested level")
+    @Test("High shelf preserves DC and output trim retains its separate 5 ms ramp")
     func sustainedSignal() {
         let level: Float = 0.10
         let steady = Array(repeating: level, count: 4096)
@@ -73,6 +110,8 @@ struct EQTransitionTests {
             let gainStep = abs(boosted[0] - initial.last!)
             #expect(gainStep < 0.002)
             #expect(zip(boosted, boosted.dropFirst()).allSatisfy { abs($1 - $0) < 0.002 })
+            #expect(abs(boosted[120] - 0.249054) < 0.0001)
+            #expect(abs(boosted[240] - 0.398107) < 0.0001)
             #expect(abs(boosted.last! - 0.398107) < 0.0001)
         }
     }

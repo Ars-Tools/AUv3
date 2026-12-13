@@ -1,5 +1,5 @@
 ---
-description: Modular effector architecture, MUTE/vDSP_biquadmD DSP rules, and MUIE theme separation invariants for AUv3.
+description: Modular effector architecture, MUTE.KSP and vDSP_biquadmD DSP rules, and MUIE theme separation invariants for AUv3.
 ---
 
 # AUv3 Agent Handoff & Engineering Rules
@@ -13,11 +13,12 @@ description: Modular effector architecture, MUTE/vDSP_biquadmD DSP rules, and MU
   - `Space` (`AUv3.Space`) — `StereoDelay`, `StereoDelayView`, `Reverb`, `ReverbView`
 
 ## 2. Core Engineering Invariants
-1. **`MUTE` + `vDSP_biquadmD` Filter Foundation**:
-   - Design all biquad sections with `MUTE.FSP.Model.Biquad` (`LPF`, `HPF`, `BPF`, `BSF`, `APF`, `LSF`, `HSF`, `PEQ`, where `ω₀ = f / sampleRate` in `[0 .. 0.5]`) and execute multi-channel filtering via `Accelerate.vDSP_biquadmD` (`MultiChannelBiquadEngine`).
+1. **`MUTE` Filter Foundation**:
+   - Design all biquad sections with `MUTE.FSP.Model.Biquad` (`LPF`, `HPF`, `BPF`, `BSF`, `APF`, `LSF`, `HSF`, `PEQ`, where `ω₀ = f / sampleRate` in `[0 .. 0.5]`).
+   - Parametric and graphic EQs use `MUTE.KSP` (`EQFilterBank`) with all six coefficients, including `a₀`, and hard bypass. Other effects use `Accelerate.vDSP_biquadmD` (`MultiChannelBiquadEngine`).
    - Always pass `.define("ACCELERATE_NEW_LAPACK")` and `.define("ACCELERATE_LAPACK_ILP64")` in `cSettings`.
 2. **Real-Time Audio Safety (`1..N` Channels)**:
-   - Pre-allocate all `vDSP_biquadm_SetupD` objects, delay rings, and `Float64` conversion buffers inside `prepare(sampleRate:maxChannels:maxFrames:)`.
+   - Pre-allocate KSP filter banks and coefficient rows, `vDSP_biquadm_SetupD` objects, delay rings, and `Float64` conversion buffers inside `prepare(sampleRate:maxChannels:maxFrames:)`.
    - `process(channels:frameCount:)` must be **100% allocation-free, lock-free, and multi-channel (`1..N`) safe**. Use double-buffered parameter/coefficient snapshots swapped via `Synchronization.Atomic`.
 3. **MIDI-Agnostic Parameter Source Assignment**:
    - Effectors must **never** parse or depend on MIDI directly. Expose parameters via `parameterDescriptors`, `setParameterValue(_:for:)`, `assign(source:to:)` (`MUCE.Signal<Double>`), and `makeAUParameterGroup(baseAddress:)`.

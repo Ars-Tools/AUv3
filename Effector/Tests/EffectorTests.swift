@@ -20,7 +20,7 @@ import Testing
 @Suite("AUv3 Shared Effector Modules Tests")
 struct EffectorTests {
 
-    @Test("ParametricEQ & GraphicEQ Exact Gain Accuracy via MUTE.FSP + vDSP_biquadmD")
+    @Test("ParametricEQ & GraphicEQ Exact Gain Accuracy via MUTE.FSP + MUTE.KSP")
     func eqGainAccuracy() {
         let sr = 48_000.0
         let n = 4_096

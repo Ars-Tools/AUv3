@@ -48,6 +48,7 @@ let package = Package(
             name: "EQ",
             dependencies: [
                 "Effector",
+                .product(name: "MUTE.KSP", package: "mute"),
                 .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUTE.ESP", package: "mute"),
                 .product(name: "MUTE.FSP", package: "mute"),
