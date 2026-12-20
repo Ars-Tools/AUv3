@@ -8,21 +8,25 @@ import Effector
 import Panels
 import Style
 import SwiftUI
+import Visualizers
 
 public struct ParametricEQView: View {
     @Bindable public var eq: ParametricEQ
     public var plotMinHeight: CGFloat
     public var plotMaxHeight: CGFloat
+    public var isMasterBypassed: Bool
     @State private var selectedBandIndex: Int = 0
 
     public init(
         eq: ParametricEQ,
         plotMinHeight: CGFloat = 128,
-        plotMaxHeight: CGFloat = 220
+        plotMaxHeight: CGFloat = 220,
+        isMasterBypassed: Bool = false
     ) {
         self.eq = eq
         self.plotMinHeight = plotMinHeight
         self.plotMaxHeight = plotMaxHeight
+        self.isMasterBypassed = isMasterBypassed
     }
 
     private func role(for idx: Int) -> AccentRole {
@@ -45,43 +49,57 @@ public struct ParametricEQView: View {
                     onReset: { eq.resetDefaults() }
                 )
 
-                BodePlotView(
-                    responseCurveDB: curveDB,
-                    handles: Binding(
-                        get: {
-                            eq.bands.map { b in
-                                BodeBandHandle(
-                                    id: b.id,
-                                    label: "\(b.id + 1)",
-                                    frequencyHz: b.frequencyHz,
-                                    gainDB: b.shape.usesGainDB ? b.gainDB : 0.0,
-                                    isEnabled: b.isEnabled,
-                                    isSelected: safeIdx == b.id,
-                                    accentRole: role(for: b.id)
-                                )
-                            }
-                        },
-                        set: { updated in
-                            var bands = eq.bands
-                            for handle in updated {
-                                guard let index = bands.firstIndex(where: { $0.id == handle.id }) else { continue }
-                                bands[index].isEnabled = handle.isEnabled
-                                bands[index].frequencyHz = max(20, min(20_000, handle.frequencyHz))
-                                if bands[index].shape.usesGainDB {
-                                    bands[index].gainDB = max(-24, min(24, handle.gainDB))
+                let effectivelyBypassed = isMasterBypassed || eq.isBypassed
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    let _ = timeline.date
+                    let specDB = eq.spectrumTap.computeLogSpectrumDB(
+                        columns: 160,
+                        freqRange: 20.0...20_000.0,
+                        sampleRate: eq.sampleRate,
+                        smoothing: 0.68
+                    )
+                    BodePlotView(
+                        responseCurveDB: curveDB,
+                        handles: Binding(
+                            get: {
+                                eq.bands.map { b in
+                                    BodeBandHandle(
+                                        id: b.id,
+                                        label: "\(b.id + 1)",
+                                        frequencyHz: b.frequencyHz,
+                                        gainDB: b.shape.usesGainDB ? b.gainDB : 0.0,
+                                        isEnabled: b.isEnabled,
+                                        isSelected: safeIdx == b.id,
+                                        accentRole: role(for: b.id)
+                                    )
                                 }
+                            },
+                            set: { updated in
+                                var bands = eq.bands
+                                for handle in updated {
+                                    guard let index = bands.firstIndex(where: { $0.id == handle.id }) else { continue }
+                                    bands[index].isEnabled = handle.isEnabled
+                                    bands[index].frequencyHz = max(20, min(20_000, handle.frequencyHz))
+                                    if bands[index].shape.usesGainDB {
+                                        bands[index].gainDB = max(-24, min(24, handle.gainDB))
+                                    }
+                                }
+                                if bands != eq.bands { eq.bands = bands }
                             }
-                            if bands != eq.bands { eq.bands = bands }
+                        ),
+                        dbRange: -18.0...18.0,
+                        freqRange: 20.0...20_000.0,
+                        spectrumCurveDB: specDB,
+                        spectrumDBRange: -84.0 ... -3.0,
+                        isSpectrumActive: !effectivelyBypassed,
+                        isBypassed: effectivelyBypassed,
+                        onSelectHandle: { idx in
+                            if eq.bands.indices.contains(idx) {
+                                selectedBandIndex = idx
+                            }
                         }
-                    ),
-                    dbRange: -18.0...18.0,
-                    freqRange: 20.0...20_000.0,
-                    onSelectHandle: { idx in
-                        if eq.bands.indices.contains(idx) {
-                            selectedBandIndex = idx
-                        }
-                    }
-                )
+                    )
+                }
                 .frame(minHeight: plotMinHeight, maxHeight: plotMaxHeight)
 
                 // Band Selector Strip + Focused Band Hardware Knobs

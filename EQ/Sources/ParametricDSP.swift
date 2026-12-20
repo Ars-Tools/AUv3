@@ -10,6 +10,7 @@ import Foundation
 import Observation
 import Style
 import Synchronization
+import Visualizers
 
 public enum ParametricFilterShape: Int, CaseIterable, Identifiable, Sendable {
     case highPass  = 0
@@ -128,6 +129,7 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
     @ObservationIgnored private let outputGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
     @ObservationIgnored private var engine: EQFilterBank
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
+    @ObservationIgnored public let spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096)
 
     public init(bands: [ParametricBand] = ParametricBand.defaultFiveBands(), sampleRate: Double = 48_000.0) {
         let initialBands = bands.isEmpty ? ParametricBand.defaultFiveBands() : bands
@@ -271,8 +273,13 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
     }
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0 else { return }
+        guard frameCount > 0 else { return }
+        if bypassAtomic.load(ordering: .acquiring) {
+            spectrumTap.pushChannels(channels, count: frameCount)
+            return
+        }
         let linGain = Float(bitPattern: outputGainBits.load(ordering: .acquiring))
         engine.process(channels: channels, frameCount: frameCount, outputGainLinear: linGain)
+        spectrumTap.pushChannels(channels, count: frameCount)
     }
 }

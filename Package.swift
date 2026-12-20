@@ -40,13 +40,14 @@ let package = Package(
                 .product(name: "MUIE.Style", package: "muie"),
                 .product(name: "MUIE.Controls", package: "muie"),
                 .product(name: "MUIE.Panels", package: "muie"),
+                .product(name: "MUIE.Visualizers", package: "muie"),
             ],
             path: "Stage/Sources",
             cSettings: commonCSettings,
             swiftSettings: commonSwiftSettings
         ),
         .testTarget(
-            name: "StageTests", dependencies: ["Stage", .product(name: "MUTE.PSP", package: "mute")], path: "Stage/Tests",
+            name: "StageTests", dependencies: ["Stage", "EQ", .product(name: "MUTE.PSP", package: "mute"), .product(name: "MUIE.Visualizers", package: "muie")], path: "Stage/Tests",
             cSettings: commonCSettings, swiftSettings: commonSwiftSettings
         ),
         .target(
@@ -75,6 +76,7 @@ let package = Package(
                 .product(name: "MUIE.Style", package: "muie"),
                 .product(name: "MUIE.Controls", package: "muie"),
                 .product(name: "MUIE.Panels", package: "muie"),
+                .product(name: "MUIE.Visualizers", package: "muie"),
             ],
             path: "EQ/Sources",
             cSettings: commonCSettings,

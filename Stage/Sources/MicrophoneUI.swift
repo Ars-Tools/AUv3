@@ -99,7 +99,7 @@ public struct MicrophoneChannelView: View {
         if compressorSelected {
             CompressorView(compressor: strip.compressor)
         } else {
-            ParametricEQView(eq: strip.eq, plotMinHeight: 148, plotMaxHeight: 206)
+            ParametricEQView(eq: strip.eq, plotMinHeight: 148, plotMaxHeight: 206, isMasterBypassed: rack.bypassed)
         }
     }
 

@@ -1,4 +1,6 @@
+import EQ
 import Foundation
+import Visualizers
 import PSP
 import Testing
 @testable import Stage
@@ -40,5 +42,73 @@ import Testing
         let mesh = scene.wireframe()
         #expect(mesh.vertices.count == 50)
         #expect(mesh.vertices.first == SIMD3<Float>(-0.5,-8.5,1))
+    }
+
+    @Test func eqSpectrumTapCapturesPreEQWhenBypassedAndPostEQWhenActive() {
+        let sr = 48_000.0
+        let rack = MicrophoneRack(sampleRate: sr)
+        rack.prepare(sampleRate: sr, maxChannels: 2, maxFrames: 4_096)
+        rack.parametricEQ.bands[2].frequencyHz = 1_000.0
+        rack.parametricEQ.bands[2].gainDB = 12.0
+        rack.parametricEQ.bands[2].q = 1.2
+        rack.parametricEQ.bands[2].isEnabled = true
+
+        let n = 4_096
+        var left = [Float](repeating: 0, count: n)
+        var right = [Float](repeating: 0, count: n)
+        func fillSine() {
+            for i in 0..<n {
+                let s = Float(0.15 * sin(2.0 * .pi * 1_000.0 * Double(i) / sr))
+                left[i] = s
+                right[i] = s
+            }
+        }
+
+        // 1. Bypassed EQ: tap receives raw pre-EQ signal
+        rack.parametricEQ.isBypassed = true
+        fillSine()
+        left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                let ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: n) }
+            }
+        }
+        let rawSpec = rack.parametricEQ.spectrumTap.computeLogSpectrumDB(
+            columns: 161, freqRange: 20.0...20_000.0, sampleRate: sr, smoothing: 0.0
+        )
+        let col1k = Int(round(log(1_000.0 / 20.0) / log(20_000.0 / 20.0) * 160.0))
+        let rawPeak = rawSpec[(col1k - 2)...(col1k + 2)].max() ?? -100.0
+
+        // 2. Active EQ (+12 dB @ 1 kHz): tap receives boosted post-EQ signal
+        rack.parametricEQ.isBypassed = false
+        for _ in 0..<2 {
+            fillSine()
+            left.withUnsafeMutableBufferPointer { lBuf in
+                right.withUnsafeMutableBufferPointer { rBuf in
+                    let ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                    ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: n) }
+                }
+            }
+        }
+        let activeSpec = rack.parametricEQ.spectrumTap.computeLogSpectrumDB(
+            columns: 161, freqRange: 20.0...20_000.0, sampleRate: sr, smoothing: 0.0
+        )
+        let activePeak = activeSpec[(col1k - 2)...(col1k + 2)].max() ?? -100.0
+        #expect(activePeak - rawPeak > 10.0 && activePeak - rawPeak < 13.5)
+
+        // 3. Master Bypass All: tap reverts to raw pre-EQ signal level
+        rack.bypassed = true
+        fillSine()
+        left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                let ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: n) }
+            }
+        }
+        let masterBypassSpec = rack.parametricEQ.spectrumTap.computeLogSpectrumDB(
+            columns: 161, freqRange: 20.0...20_000.0, sampleRate: sr, smoothing: 0.0
+        )
+        let masterBypassPeak = masterBypassSpec[(col1k - 2)...(col1k + 2)].max() ?? -100.0
+        #expect(abs(masterBypassPeak - rawPeak) < 0.5)
     }
 }

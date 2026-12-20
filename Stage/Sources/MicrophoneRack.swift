@@ -6,6 +6,7 @@ import Foundation
 import PSP
 import Observation
 import Synchronization
+import Visualizers
 
 /// Serializable snapshot of a single effector's bypass flag and parameter values
 public struct SingleEffectState: Codable, Equatable, Sendable {
@@ -185,9 +186,22 @@ public final class MicrophoneRack: @unchecked Sendable {
     }
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassedRT.load(ordering: .acquiring), frameCount > 0, let base = channels.baseAddress else { return }
-        guard channels.count <= strips.count else { return }
-        if linkedRT.load(ordering: .acquiring) {
+        guard frameCount > 0, let base = channels.baseAddress, channels.count <= strips.count else { return }
+        let isLinked = linkedRT.load(ordering: .acquiring)
+        if bypassedRT.load(ordering: .acquiring) {
+            if isLinked {
+                strips[0].eq.spectrumTap.pushChannels(channels, count: frameCount)
+            } else {
+                for i in 0..<min(channels.count, strips.count) {
+                    strips[i].eq.spectrumTap.pushChannels(
+                        UnsafeBufferPointer(start: base.advanced(by: i), count: 1),
+                        count: frameCount
+                    )
+                }
+            }
+            return
+        }
+        if isLinked {
             strips[0].process(channels, frameCount)
         } else {
             for i in 0..<min(channels.count, strips.count) {

@@ -8,6 +8,7 @@ import Effector
 import Panels
 import Style
 import SwiftUI
+import Visualizers
 
 public struct GraphicEQView: View {
     @Bindable public var eq: GraphicEQ
@@ -28,12 +29,25 @@ public struct GraphicEQView: View {
                     onReset: { eq.resetFlat() }
                 )
 
-                BodePlotView(
-                    responseCurveDB: curve,
-                    handles: .constant([]),
-                    dbRange: -16.0...16.0,
-                    freqRange: 20.0...20_000.0
-                )
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    let _ = timeline.date
+                    let specDB = eq.spectrumTap.computeLogSpectrumDB(
+                        columns: 160,
+                        freqRange: 20.0...20_000.0,
+                        sampleRate: eq.sampleRate,
+                        smoothing: 0.68
+                    )
+                    BodePlotView(
+                        responseCurveDB: curve,
+                        handles: .constant([]),
+                        dbRange: -16.0...16.0,
+                        freqRange: 20.0...20_000.0,
+                        spectrumCurveDB: specDB,
+                        spectrumDBRange: -84.0 ... -3.0,
+                        isSpectrumActive: !eq.isBypassed,
+                        isBypassed: eq.isBypassed
+                    )
+                }
                 .frame(height: 82)
                 .allowsHitTesting(false)
 

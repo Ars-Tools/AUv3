@@ -10,6 +10,7 @@ import Foundation
 import Observation
 import Style
 import Synchronization
+import Visualizers
 
 @Observable
 public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
@@ -53,6 +54,7 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
     @ObservationIgnored private let outputGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
     @ObservationIgnored private var engine: EQFilterBank
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
+    @ObservationIgnored public let spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096)
 
     public init(sampleRate: Double = 48_000.0) {
         self.bandGainsDB = Array(repeating: 0.0, count: Self.iso10FrequenciesHz.count)
@@ -143,8 +145,13 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
     }
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0 else { return }
+        guard frameCount > 0 else { return }
+        if bypassAtomic.load(ordering: .acquiring) {
+            spectrumTap.pushChannels(channels, count: frameCount)
+            return
+        }
         let linGain = Float(bitPattern: outputGainBits.load(ordering: .acquiring))
         engine.process(channels: channels, frameCount: frameCount, outputGainLinear: linGain)
+        spectrumTap.pushChannels(channels, count: frameCount)
     }
 }
