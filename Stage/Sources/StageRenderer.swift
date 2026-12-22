@@ -15,21 +15,21 @@ public protocol InstrumentRenderer {
 public struct StageRenderContext: Sendable {
     public let projection: ViewportProjection
     public let eye: SIMD3<Float>
-    /// Authoritative `CAMetalDisplayLink` presentation timestamp (`CFTimeInterval`).
-    public let presentationTimestamp: CFTimeInterval
-    /// `CAMetalDisplayLink` submission deadline timestamp (`CFTimeInterval`).
-    public let targetTimestamp: CFTimeInterval
+    /// Scheduled scanout timestamp on the active `DisplayLink`'s `time` axis.
+    public let presentation: CMTime
+    /// Submission deadline on the `base` (`CMClock.hostTimeClock`) axis.
+    public let deadline: CMTime
 
     public init(
         projection: ViewportProjection,
         eye: SIMD3<Float>,
-        presentationTimestamp: CFTimeInterval = 0,
-        targetTimestamp: CFTimeInterval = 0
+        presentation: CMTime = .zero,
+        deadline: CMTime = .zero
     ) {
         self.projection = projection
         self.eye = eye
-        self.presentationTimestamp = presentationTimestamp
-        self.targetTimestamp = targetTimestamp
+        self.presentation = presentation
+        self.deadline = deadline
     }
 }
 
