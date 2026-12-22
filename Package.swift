@@ -26,10 +26,10 @@ let package = Package(
         .library(name: "AUv3.Space", targets: ["Space"]),
     ],
     dependencies: [
-        .package(path: "../MUGE"),
+        .package(url: "https://github.com/ars-tools/muge.git", branch: "experimental"),
         .package(url: "https://github.com/ars-tools/muce.git", branch: "release"),
         .package(url: "https://github.com/ars-tools/mute.git", branch: "experimental"),
-        .package(path: "../MUIE"),
+        .package(url: "https://github.com/ars-tools/muie.git", branch: "experimental"),
     ],
     targets: [
         .target(
