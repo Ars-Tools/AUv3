@@ -5,11 +5,15 @@ import QuartzCore
 import Viewport
 import simd
 
-/// An instrument owns the representation of its snapshot. Stage owns the pass.
+/// An instrument owns the representation of its snapshot. Stage owns the Metal 4 render pass.
 public protocol InstrumentRenderer {
     associatedtype Snapshot
-    func encodeInstrument(into encoder: MTLRenderCommandEncoder, snapshot: Snapshot,
-                          context: StageRenderContext)
+    func encodeInstrument(
+        into encoder: any MTL4RenderCommandEncoder,
+        snapshot: Snapshot,
+        slot: Int,
+        context: StageRenderContext
+    )
 }
 
 public struct StageRenderContext: Sendable {
@@ -64,32 +68,46 @@ public struct RecordingGeometry: Equatable, Sendable {
     }
 }
 
-/// The recording rig and instrument share the host's projection, MSAA and depth attachment.
+/// Metal 4 stage pass renderer sharing the host's projection, MSAA, residency set, and depth attachment.
 public final class StageRenderer {
-    private let pipeline: MTLRenderPipelineState
-    private let depth: MTLDepthStencilState
-    private var vertices: MTLBuffer?
+    private static let uniformSlotStride = 512 // 0: float4x4 matrix (256B aligned), +256: float4 tint (256B aligned)
+
+    public let metal4: Metal4Context
+    private let pipeline: any MTLRenderPipelineState
+    private let depth: any MTLDepthStencilState
+    private let uniformBuffer: any MTLBuffer
+    private let vertexTable: any MTL4ArgumentTable
+    private let fragmentTable: any MTL4ArgumentTable
+    private var vertices: (any MTLBuffer)?
     private var vertexCount = 0
+    private var activeSlot = 0
 
     public var recording: RecordingGeometry? {
         didSet {
             guard recording != oldValue else { return }
+            let oldVertices = vertices
             guard let geometry = recording else {
+                metal4.swapResident(old: oldVertices, new: nil, retiringSlot: activeSlot)
                 vertices = nil
                 vertexCount = 0
                 return
             }
             let mesh = geometry.wireframe()
             vertexCount = mesh.vertices.count
-            vertices = mesh.vertices.withUnsafeBytes { bytes -> MTLBuffer? in
+            let newVertices = mesh.vertices.withUnsafeBytes { bytes -> (any MTLBuffer)? in
                 guard !bytes.isEmpty, let data = bytes.baseAddress else { return nil }
-                return pipeline.device.makeBuffer(bytes: data, length: bytes.count)
+                return metal4.device.makeBuffer(bytes: data, length: bytes.count, options: .storageModeShared)
             }
+            metal4.swapResident(old: oldVertices, new: newVertices, retiringSlot: activeSlot)
+            vertices = newVertices
         }
     }
 
-    public init?(device: MTLDevice, sampleCount: Int, color: MTLPixelFormat = .bgra8Unorm,
-                 depthFormat: MTLPixelFormat = .depth32Float) {
+    public init?(
+        context: Metal4Context,
+        sampleCount: Int,
+        color: MTLPixelFormat = .bgra8Unorm
+    ) {
         let source = """
         #include <metal_stdlib>
         using namespace metal;
@@ -99,39 +117,69 @@ public final class StageRenderer {
         }
         fragment float4 stageColor(constant float4 &tint [[buffer(0)]]) { return tint; }
         """
-        guard let library = try? device.makeLibrary(source: source, options: nil) else { return nil }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = library.makeFunction(name: "stageVertex")
-        desc.fragmentFunction = library.makeFunction(name: "stageColor")
-        desc.rasterSampleCount = sampleCount
-        desc.depthAttachmentPixelFormat = depthFormat
-        desc.colorAttachments[0].pixelFormat = color
-        desc.colorAttachments[0].isBlendingEnabled = true
-        desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         let state = MTLDepthStencilDescriptor()
         state.depthCompareFunction = .lessEqual
         state.isDepthWriteEnabled = false
-        guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc),
-              let depth = device.makeDepthStencilState(descriptor: state) else { return nil }
+
+        guard let library = context.makeLibrary(source: source, name: "AUv3.Stage"),
+              let pipeline = context.makeRenderPipeline(
+                  library: library,
+                  vertex: "stageVertex",
+                  fragment: "stageColor",
+                  pixelFormat: color,
+                  sampleCount: sampleCount,
+                  alphaBlend: true
+              ),
+              let depth = context.device.makeDepthStencilState(descriptor: state),
+              let uBuf = context.device.makeBuffer(
+                  length: Self.uniformSlotStride * context.slotCount,
+                  options: .storageModeShared
+              ),
+              let vTable = context.makeArgumentTable(maxBufferCount: 2),
+              let fTable = context.makeArgumentTable(maxBufferCount: 1) else {
+            return nil
+        }
+
+        context.addResident(uBuf)
+        self.metal4 = context
         self.pipeline = pipeline
         self.depth = depth
+        self.uniformBuffer = uBuf
+        self.vertexTable = vTable
+        self.fragmentTable = fTable
     }
 
+    @discardableResult
     public func encode<Instrument: InstrumentRenderer>(
-        into command: MTLCommandBuffer, pass: MTLRenderPassDescriptor, context: StageRenderContext,
-        instrument: Instrument, snapshot: Instrument.Snapshot
-    ) {
-        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        into command: any MTL4CommandBuffer,
+        pass: MTL4RenderPassDescriptor,
+        slot: Int,
+        context: StageRenderContext,
+        instrument: Instrument,
+        snapshot: Instrument.Snapshot
+    ) -> Bool {
+        activeSlot = slot
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         defer { encoder.endEncoding() }
-        instrument.encodeInstrument(into: encoder, snapshot: snapshot, context: context)
-        guard let vertices, var tint = recording?.tint else { return }
-        var matrix = context.projection.matrix
+
+        instrument.encodeInstrument(into: encoder, snapshot: snapshot, slot: slot, context: context)
+        guard let vertices, vertexCount > 0, let tint = recording?.tint else { return true }
+
+        let slotOffset = (slot % metal4.slotCount) * Self.uniformSlotStride
+        let raw = uniformBuffer.contents().advanced(by: slotOffset)
+        raw.storeBytes(of: context.projection.matrix, as: simd_float4x4.self)
+        raw.advanced(by: 256).storeBytes(of: tint, as: SIMD4<Float>.self)
+
+        let gpuBase = uniformBuffer.gpuAddress + UInt64(slotOffset)
+        vertexTable.setAddress(vertices.gpuAddress, index: 0)
+        vertexTable.setAddress(gpuBase, index: 1)
+        fragmentTable.setAddress(gpuBase + 256, index: 0)
+
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depth)
-        encoder.setVertexBuffer(vertices, offset: 0, index: 0)
-        encoder.setVertexBytes(&matrix, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-        encoder.setFragmentBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: vertexCount)
+        encoder.setArgumentTable(vertexTable, stages: .vertex)
+        encoder.setArgumentTable(fragmentTable, stages: .fragment)
+        encoder.drawPrimitives(primitiveType: .line, vertexStart: 0, vertexCount: vertexCount)
+        return true
     }
 }
