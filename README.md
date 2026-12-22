@@ -1,6 +1,6 @@
 # AUv3 — Shared Real-Time Effector DSP & Theme-Adaptive UI Modules
 
-`AUv3` provides modular, individually importable Swift 6.4 (`ApproachableConcurrency`) audio effector targets designed for injection into the Swift AUv3 signal path of multiple instruments (`Forte`, etc.) on **macOS 27+** and **iOS 27+**.
+`AUv3` provides modular, individually importable Swift 6.4 (`ApproachableConcurrency`) audio effector targets designed for injection into the Swift AUv3 signal path of multiple instruments (`Forte`, etc.) on **macOS 27+**, **Mac Catalyst 27+**, and **iOS 27+**.
 
 All biquad sections use `MUTE.FSP.Model.Biquad`. Both EQs use `MUTE.KSP` for filtering. Other effects retain the shared `Accelerate.vDSP_biquadmD` engine. SwiftUI views delegate visual decoration to the host instrument via **`MUIE`** (`@Environment(\.instrumentTheme)`).
 

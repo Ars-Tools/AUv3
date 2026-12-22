@@ -1,6 +1,7 @@
 import CoreGraphics
 import Metal
 import PSP
+import QuartzCore
 import Viewport
 import simd
 
@@ -11,13 +12,24 @@ public protocol InstrumentRenderer {
                           context: StageRenderContext)
 }
 
-public struct StageRenderContext {
+public struct StageRenderContext: Sendable {
     public let projection: ViewportProjection
     public let eye: SIMD3<Float>
+    /// Authoritative `CAMetalDisplayLink` presentation timestamp (`CFTimeInterval`).
+    public let presentationTimestamp: CFTimeInterval
+    /// `CAMetalDisplayLink` submission deadline timestamp (`CFTimeInterval`).
+    public let targetTimestamp: CFTimeInterval
 
-    public init(projection: ViewportProjection, eye: SIMD3<Float>) {
+    public init(
+        projection: ViewportProjection,
+        eye: SIMD3<Float>,
+        presentationTimestamp: CFTimeInterval = 0,
+        targetTimestamp: CFTimeInterval = 0
+    ) {
         self.projection = projection
         self.eye = eye
+        self.presentationTimestamp = presentationTimestamp
+        self.targetTimestamp = targetTimestamp
     }
 }
 

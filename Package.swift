@@ -14,6 +14,7 @@ let package = Package(
     name: "AUv3",
     platforms: [
         .iOS(.v27),
+        .macCatalyst(.v27),
         .macOS(.v27),
     ],
     products: [
@@ -25,10 +26,10 @@ let package = Package(
         .library(name: "AUv3.Space", targets: ["Space"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ars-tools/muge.git", branch: "experimental"),
+        .package(path: "../MUGE"),
         .package(url: "https://github.com/ars-tools/muce.git", branch: "release"),
         .package(url: "https://github.com/ars-tools/mute.git", branch: "experimental"),
-        .package(url: "https://github.com/ars-tools/muie.git", branch: "experimental"),
+        .package(path: "../MUIE"),
     ],
     targets: [
         .target(
