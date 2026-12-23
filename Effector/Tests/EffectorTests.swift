@@ -90,6 +90,66 @@ struct EffectorTests {
         let tailPeak = l.suffix(1024).reduce(Float(0)) { max($0, abs($1)) }
         #expect(tailPeak < 0.26)
         #expect(comp.currentGainReductionDB > 10.0)
+
+        // Exact numerical agreement (< 2e-5) against scalar soft-knee + parallel-mix reference across chunk boundaries
+        for knee in [6.0, 0.0] {
+            let vecComp = Compressor(sampleRate: sr)
+            vecComp.prepare(sampleRate: sr, maxChannels: 2, maxFrames: 256)
+            vecComp.thresholdDB = -21.0
+            vecComp.ratio = 4.5
+            vecComp.kneeDB = knee
+            vecComp.attackMs = 8.0
+            vecComp.releaseMs = 95.0
+            vecComp.sidechainHPFHz = 20.0 // bypass SC HPF to isolate detector/ballistics/vForce curve
+            vecComp.makeupDB = 3.5
+            vecComp.mixPercent = 64.0
+
+            let frames = 1_200
+            var chL = (0..<frames).map { i -> Float in
+                let env = Float(0.02 + 0.75 * abs(sin(Double(i) * 0.0041)))
+                return env * Float(sin(2.0 * .pi * 310.0 * Double(i) / sr))
+            }
+            var chR = (0..<frames).map { i -> Float in
+                let env = Float(0.02 + 0.65 * abs(cos(Double(i) * 0.0033)))
+                return env * Float(cos(2.0 * .pi * 520.0 * Double(i) / sr))
+            }
+            let refInL = chL
+            let refInR = chR
+
+            chL.withUnsafeMutableBufferPointer { lBuf in
+                chR.withUnsafeMutableBufferPointer { rBuf in
+                    vecComp.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: frames)
+                }
+            }
+
+            let slope = Float(1.0 - 1.0 / 4.5)
+            let halfKnee = Float(0.5 * knee)
+            let kneeF = Float(knee)
+            let att = Float(exp(-1.0 / (0.008 * sr)))
+            let rel = Float(exp(-1.0 / (0.095 * sr)))
+            let makeup = Float(pow(10.0, 3.5 / 20.0))
+            let mix = Float(0.64)
+            var curGR: Float = 0.0
+            var maxErr: Float = 0.0
+            for i in 0..<frames {
+                let sc = 0.5 * (refInL[i] + refInR[i])
+                let over = 20.0 * log10f(max(1.0e-6, abs(sc))) - (-21.0)
+                let targetGR: Float
+                if kneeF > 0.01 && abs(over) < halfKnee {
+                    let u = over + halfKnee
+                    targetGR = slope * (u * u) / (2.0 * kneeF)
+                } else if over >= halfKnee {
+                    targetGR = slope * over
+                } else {
+                    targetGR = 0.0
+                }
+                let coeff = (targetGR > curGR) ? att : rel
+                curGR = coeff * curGR + (1.0 - coeff) * targetGR
+                let g = (1.0 - mix) + mix * powf(10.0, -curGR * 0.05) * makeup
+                maxErr = max(maxErr, abs(chL[i] - refInL[i] * g), abs(chR[i] - refInR[i] * g))
+            }
+            #expect(maxErr < 2.0e-5, "Compressor knee=\(knee) differed from scalar reference by \(maxErr)")
+        }
     }
 
     @Test("StereoDelay Impulse Echo Timing, Reverb Tail, & Modulation Stereo Spread")

@@ -20,6 +20,7 @@ private struct CompressorSnapshot: Sendable {
     var releaseCoeff: Float = 0.999
     var makeupLinear: Float = 1.0
     var mix: Float = 1.0
+    var hpfEnabled: Bool = true
 }
 
 @Observable
@@ -53,9 +54,10 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
     @ObservationIgnored private var snapLock = os_unfair_lock_s()
 
     @ObservationIgnored private let sidechainEngine: MultiChannelBiquadEngine
-    @ObservationIgnored private var sidechainMonoBuf: [Float] = [Float](repeating: 0, count: 4096)
-    @ObservationIgnored private var dryScratch: [Float] = [Float](repeating: 0, count: 8 * 4096)
-    @ObservationIgnored private var envDB: Float = -96.0
+    @ObservationIgnored private var scScratch: UnsafeMutablePointer<Float>
+    @ObservationIgnored private var gainScratch: UnsafeMutablePointer<Float>
+    @ObservationIgnored private var scratchCapacity: Int
+    @ObservationIgnored private var envDB: Float = 0.0
     @ObservationIgnored private let resetAtomic = Atomic<Bool>(false)
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
     @ObservationIgnored private var maxChannels: Int = 8
@@ -63,9 +65,20 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
 
     public init(sampleRate: Double = 48_000.0) {
         self.sampleRate = max(8_000.0, sampleRate)
-        self.sidechainEngine = MultiChannelBiquadEngine(stages: 1, sampleRate: sampleRate, maxChannels: 1, maxFrames: 4096)
+        let initCap = 4_096
+        self.scratchCapacity = initCap
+        self.scScratch = .allocate(capacity: initCap)
+        self.scScratch.initialize(repeating: 0, count: initCap)
+        self.gainScratch = .allocate(capacity: initCap)
+        self.gainScratch.initialize(repeating: 1, count: initCap)
+        self.sidechainEngine = MultiChannelBiquadEngine(stages: 1, sampleRate: sampleRate, maxChannels: 1, maxFrames: initCap)
         updateSidechainFilter()
         publishSnapshot()
+    }
+
+    deinit {
+        scScratch.deallocate()
+        gainScratch.deallocate()
     }
 
     public func resetDefaults() {
@@ -86,6 +99,7 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
             ? Model.Biquad.PEQ(ω₀: 0.125, Q: 1.0, dB: 0.0)
             : Model.Biquad.HPF(ω₀: hz / fs, Q: 0.7071)
         sidechainEngine.updateSections([sec])
+        publishSnapshot()
     }
 
     private func publishSnapshot() {
@@ -99,7 +113,8 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
             attackCoeff: Float(exp(-1.0 / attSamples)),
             releaseCoeff: Float(exp(-1.0 / relSamples)),
             makeupLinear: Float(pow(10.0, max(-12.0, min(24.0, makeupDB)) / 20.0)),
-            mix: Float(max(0.0, min(100.0, mixPercent)) * 0.01)
+            mix: Float(max(0.0, min(100.0, mixPercent)) * 0.01),
+            hpfEnabled: sidechainHPFHz > 20.5
         )
         os_unfair_lock_lock(&snapLock)
         let next = 1 - activeSlot.load(ordering: .acquiring)
@@ -156,14 +171,16 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         self.maxChannels = max(1, maxChannels)
         self.maxFrames = max(64, maxFrames)
         sidechainEngine.prepare(stages: 1, sampleRate: self.sampleRate, maxChannels: 1, maxFrames: self.maxFrames)
-        if sidechainMonoBuf.count < self.maxFrames {
-            sidechainMonoBuf = [Float](repeating: 0, count: self.maxFrames)
-        }
-        if dryScratch.count < self.maxChannels * self.maxFrames {
-            dryScratch = [Float](repeating: 0, count: self.maxChannels * self.maxFrames)
+        if self.maxFrames > scratchCapacity {
+            scScratch.deallocate()
+            gainScratch.deallocate()
+            scratchCapacity = self.maxFrames
+            scScratch = .allocate(capacity: scratchCapacity)
+            scScratch.initialize(repeating: 0, count: scratchCapacity)
+            gainScratch = .allocate(capacity: scratchCapacity)
+            gainScratch.initialize(repeating: 1, count: scratchCapacity)
         }
         updateSidechainFilter()
-        publishSnapshot()
     }
 
     public func reset() {
@@ -174,7 +191,7 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
         guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0, !channels.isEmpty else { return }
         if resetAtomic.exchange(false, ordering: .acquiringAndReleasing) {
-            envDB = -96.0
+            envDB = 0.0
         }
 
         let chCount = min(channels.count, maxChannels)
@@ -182,74 +199,118 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         let invCh = 1.0 / Float(chCount)
         let slope = 1.0 - (1.0 / max(1.0, s.ratio))
         let halfKnee = 0.5 * s.kneeDB
+        let scBase = scScratch
+        let gainBase = gainScratch
 
+        var curGR = max(0.0, -envDB)
+        let att = s.attackCoeff
+        let oneMinusAtt = 1.0 - att
+        let rel = s.releaseCoeff
+        let oneMinusRel = 1.0 - rel
         var maxBlockGR: Float = 0.0
         var offset = 0
 
-        sidechainMonoBuf.withUnsafeMutableBufferPointer { scBuf in
-            dryScratch.withUnsafeMutableBufferPointer { dryBuf in
-                guard let scBase = scBuf.baseAddress, let dryBase = dryBuf.baseAddress else { return }
+        while offset < frameCount {
+            let chunk = min(maxFrames, frameCount - offset)
+            let len = vDSP_Length(chunk)
+            var n32 = Int32(chunk)
+
+            // 1. Sum linked sidechain detector across 1..N channels via vDSP
+            if chCount == 1 {
+                memcpy(scBase, channels[0].advanced(by: offset), chunk * MemoryLayout<Float>.stride)
+            } else if chCount == 2 {
+                var half: Float = 0.5
+                vDSP_vasm(
+                    channels[0].advanced(by: offset), 1,
+                    channels[1].advanced(by: offset), 1,
+                    &half,
+                    scBase, 1,
+                    len
+                )
+            } else {
+                vDSP_vadd(
+                    channels[0].advanced(by: offset), 1,
+                    channels[1].advanced(by: offset), 1,
+                    scBase, 1,
+                    len
+                )
+                for ch in 2..<chCount {
+                    vDSP_vadd(scBase, 1, channels[ch].advanced(by: offset), 1, scBase, 1, len)
+                }
+                var scale = invCh
+                vDSP_vsmul(scBase, 1, &scale, scBase, 1, len)
+            }
+
+            // 2. High-pass filter sidechain detector via `MUTE.FSP` + `vDSP_biquadmD`
+            if s.hpfEnabled {
                 var scChannelPtr = scBase
-
-                while offset < frameCount {
-                    let chunk = min(maxFrames, frameCount - offset)
-
-                    // 1. Sum linked sidechain detector & cache dry signal for parallel mix
-                    vDSP_vclr(scBase, 1, vDSP_Length(chunk))
-                    for ch in 0..<chCount {
-                        let src = channels[ch].advanced(by: offset)
-                        let dryDst = dryBase.advanced(by: ch * maxFrames)
-                        memcpy(dryDst, src, chunk * MemoryLayout<Float>.stride)
-                        vDSP_vadd(scBase, 1, src, 1, scBase, 1, vDSP_Length(chunk))
-                    }
-                    var scale = invCh
-                    vDSP_vsmul(scBase, 1, &scale, scBase, 1, vDSP_Length(chunk))
-
-                    // 2. High-pass filter sidechain detector via `MUTE.FSP` + `vDSP_biquadmD`
-                    withUnsafePointer(to: &scChannelPtr) { ptrToPtr in
-                        sidechainEngine.process(
-                            channels: UnsafeBufferPointer(start: ptrToPtr, count: 1),
-                            frameCount: chunk
-                        )
-                    }
-
-                    // 3. Soft-knee gain computer + decoupled attack/release ballistics
-                    for i in 0..<chunk {
-                        let absX = max(1.0e-6, abs(scBase[i]))
-                        let inDB = 20.0 * log10f(absX)
-                        let over = inDB - s.thresholdDB
-
-                        let targetGR: Float
-                        if s.kneeDB > 0.01 && abs(over) < halfKnee {
-                            let u = over + halfKnee
-                            targetGR = slope * (u * u) / (2.0 * s.kneeDB)
-                        } else if over >= halfKnee {
-                            targetGR = slope * over
-                        } else {
-                            targetGR = 0.0
-                        }
-
-                        // Smooth GR in dB domain (attack when GR increases, release when GR relaxes)
-                        let curGR = max(0.0, -envDB)
-                        let coeff = (targetGR > curGR) ? s.attackCoeff : s.releaseCoeff
-                        let smoothedGR = coeff * curGR + (1.0 - coeff) * targetGR
-                        envDB = -smoothedGR
-                        if smoothedGR > maxBlockGR { maxBlockGR = smoothedGR }
-
-                        let wetGain = powf(10.0, (-smoothedGR) * 0.05) * s.makeupLinear
-                        let dryMix = 1.0 - s.mix
-                        let wetMix = s.mix * wetGain
-                        for ch in 0..<chCount {
-                            let dryVal = dryBase[ch * maxFrames + i]
-                            channels[ch][offset + i] = dryMix * dryVal + wetMix * dryVal
-                        }
-                    }
-
-                    offset += chunk
+                withUnsafePointer(to: &scChannelPtr) { ptrToPtr in
+                    sidechainEngine.process(
+                        channels: UnsafeBufferPointer(start: ptrToPtr, count: 1),
+                        frameCount: chunk
+                    )
                 }
             }
+
+            // 3. Vectorized level detector `over = 20 * log10(max(1e-6, |x|)) - thresholdDB` (`vDSP` + `vvlog10f`)
+            vDSP_vabs(scBase, 1, scBase, 1, len)
+            var floorEps: Float = 1.0e-6
+            vDSP_vthr(scBase, 1, &floorEps, scBase, 1, len)
+            vvlog10f(scBase, scBase, &n32)
+            var twenty: Float = 20.0
+            var negThresh: Float = -s.thresholdDB
+            vDSP_vsmsa(scBase, 1, &twenty, &negThresh, scBase, 1, len)
+
+            // 4. Branchless vectorized soft/hard-knee gain computer -> `scBase[0..<chunk] = targetGR`
+            var zero: Float = 0.0
+            var slp = slope
+            if s.kneeDB > 0.01 {
+                var posHalfKnee = halfKnee
+                var negHalfKnee = -halfKnee
+                var kneeMax = s.kneeDB
+                var invTwoKnee: Float = 1.0 / (2.0 * s.kneeDB)
+                vDSP_vsadd(scBase, 1, &posHalfKnee, gainBase, 1, len)
+                vDSP_vclip(gainBase, 1, &zero, &kneeMax, gainBase, 1, len)
+                vDSP_vsq(gainBase, 1, gainBase, 1, len)
+                vDSP_vsadd(scBase, 1, &negHalfKnee, scBase, 1, len)
+                vDSP_vthr(scBase, 1, &zero, scBase, 1, len)
+                vDSP_vsma(gainBase, 1, &invTwoKnee, scBase, 1, scBase, 1, len)
+                vDSP_vsmul(scBase, 1, &slp, scBase, 1, len)
+            } else {
+                vDSP_vthr(scBase, 1, &zero, scBase, 1, len)
+                vDSP_vsmul(scBase, 1, &slp, scBase, 1, len)
+            }
+
+            // 5. Tight 1-pole decoupled attack/release ballistics recurrence
+            for i in 0..<chunk {
+                let targetGR = scBase[i]
+                curGR = (targetGR > curGR)
+                    ? fma(att, curGR, oneMinusAtt * targetGR)
+                    : fma(rel, curGR, oneMinusRel * targetGR)
+                gainBase[i] = curGR
+            }
+
+            var chunkMaxGR: Float = 0.0
+            vDSP_maxv(gainBase, 1, &chunkMaxGR, len)
+            if chunkMaxGR > maxBlockGR { maxBlockGR = chunkMaxGR }
+
+            // 6. Vectorized dB -> linear (`vvexpf`) + parallel mix (`vDSP_vsmsa`) + in-place channel multiply (`vDSP_vmul`)
+            var dbToLn: Float = -0.11512925464970229 // -ln(10) / 20
+            vDSP_vsmul(gainBase, 1, &dbToLn, gainBase, 1, len)
+            vvexpf(gainBase, gainBase, &n32)
+            var wetScale: Float = s.mix * s.makeupLinear
+            var dryMix: Float = 1.0 - s.mix
+            vDSP_vsmsa(gainBase, 1, &wetScale, &dryMix, gainBase, 1, len)
+
+            for ch in 0..<chCount {
+                let chPtr = channels[ch].advanced(by: offset)
+                vDSP_vmul(chPtr, 1, gainBase, 1, chPtr, 1, len)
+            }
+
+            offset += chunk
         }
 
+        envDB = -curGR
         grBits.store(maxBlockGR.bitPattern, ordering: .releasing)
     }
 }
