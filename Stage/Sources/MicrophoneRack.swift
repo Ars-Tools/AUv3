@@ -63,6 +63,27 @@ public let microphoneMultiChannelCallback: @convention(c) (
     chain.process(channels: slice, frameCount: Int(frameCount))
 }
 
+/// Render-thread C callback raising lock-free filter/envelope reset flags across all strips.
+public let microphoneResetCallback: @convention(c) (UnsafeMutableRawPointer) -> Void = { rawCtx in
+    Unmanaged<MicrophoneRack>.fromOpaque(rawCtx)._withUnsafeGuaranteedRef { $0.reset() }
+}
+
+/// Render-thread C callback applying an integer-indexed AUParameter update with zero allocations.
+public let microphoneParameterCallback: @convention(c) (UnsafeMutableRawPointer, UInt64, Float) -> Void = { rawCtx, address, value in
+    Unmanaged<MicrophoneRack>.fromOpaque(rawCtx)._withUnsafeGuaranteedRef {
+        _ = $0.applyAUParameterFast(address: address, value: value)
+    }
+}
+
+/// Render-thread C callback reading an integer-indexed AUParameter value with zero allocations.
+public let microphoneReadParameterCallback: @convention(c) (UnsafeMutableRawPointer, UInt64, UnsafeMutablePointer<Float>) -> Bool = { rawCtx, address, outPtr in
+    Unmanaged<MicrophoneRack>.fromOpaque(rawCtx)._withUnsafeGuaranteedRef { rack in
+        guard let v = rack.readAUParameterFast(address: address) else { return false }
+        outPtr.pointee = v
+        return true
+    }
+}
+
 @Observable
 public final class MicrophoneStrip: @unchecked Sendable {
     public let eq: ParametricEQ
@@ -239,17 +260,163 @@ public final class MicrophoneRack: @unchecked Sendable {
 
     @discardableResult
     public func handleAUParameter(address: AUParameterAddress, value: AUValue) -> Bool {
+        if applyAUParameterFast(address: address, value: value) { return true }
         guard let (fx, base) = resolve(address) else { return false }
         return fx.handleAUParameter(address: address, value: value, baseAddress: base)
     }
 
     public func provideAUParameterValue(address: AUParameterAddress) -> AUValue? {
+        if let fast = readAUParameterFast(address: address) { return fast }
         guard let (fx, base) = resolve(address) else { return nil }
         if address == base { return fx.isBypassed ? 1 : 0 }
         let i = Int(address - base) - 1
         let descs = fx.parameterDescriptors
         guard descs.indices.contains(i) else { return nil }
         return AUValue(fx.parameterValue(for: descs[i].id))
+    }
+
+    @inline(__always)
+    fileprivate func resolveFast(_ address: UInt64) -> (stripIndex: Int, isCompressor: Bool, rel: Int)? {
+        guard address >= 1_000 else { return nil }
+        let stripIdx: Int
+        let stripBase: UInt64
+        if address < 2_000 {
+            if address >= 1_300 { return nil }
+            stripIdx = 0
+            stripBase = 1_000
+        } else {
+            stripIdx = 1 + Int((address - 2_000) / 300)
+            stripBase = 2_000 + UInt64(stripIdx - 1) * 300
+        }
+        guard stripIdx >= 0 && stripIdx < strips.count else { return nil }
+        if address < stripBase + 100 {
+            return (stripIdx, false, Int(address - stripBase))
+        }
+        if address >= stripBase + 200 && address < stripBase + 300 {
+            return (stripIdx, true, Int(address - (stripBase + 200)))
+        }
+        return nil
+    }
+
+    /// Direct integer-indexed AU parameter update (zero `String` or `[ParameterDescriptor]` allocations on RT thread).
+    @discardableResult
+    public func applyAUParameterFast(address: UInt64, value: Float) -> Bool {
+        guard let target = resolveFast(address) else { return false }
+        let strip = strips[target.stripIndex]
+        let rel = target.rel
+        if !target.isCompressor {
+            let eq = strip.eq
+            if rel == 0 {
+                let b = value >= 0.5
+                if eq.isBypassed != b { eq.isBypassed = b }
+                return true
+            }
+            let bandCount = eq.bands.count
+            if rel >= 1 && rel <= 5 * bandCount {
+                let bandIdx = (rel - 1) / 5
+                let field = (rel - 1) % 5
+                switch field {
+                case 0:
+                    let en = value >= 0.5
+                    if eq.bands[bandIdx].isEnabled != en { eq.bands[bandIdx].isEnabled = en }
+                case 1:
+                    let raw = max(0, min(ParametricFilterShape.allCases.count - 1, Int(value.rounded())))
+                    let sh = ParametricFilterShape(rawValue: raw) ?? .peaking
+                    if eq.bands[bandIdx].shape != sh { eq.bands[bandIdx].shape = sh }
+                case 2:
+                    let hz = max(20.0, min(20_000.0, Double(value)))
+                    if eq.bands[bandIdx].frequencyHz != hz { eq.bands[bandIdx].frequencyHz = hz }
+                case 3:
+                    let db = max(-24.0, min(24.0, Double(value)))
+                    if eq.bands[bandIdx].gainDB != db { eq.bands[bandIdx].gainDB = db }
+                case 4:
+                    let q = max(0.10, min(18.0, Double(value)))
+                    if eq.bands[bandIdx].q != q { eq.bands[bandIdx].q = q }
+                default:
+                    return false
+                }
+                return true
+            }
+            if rel == 1 + 5 * bandCount {
+                let db = max(-24.0, min(24.0, Double(value)))
+                if eq.outputGainDB != db { eq.outputGainDB = db }
+                return true
+            }
+            return false
+        } else {
+            let comp = strip.compressor
+            switch rel {
+            case 0:
+                let b = value >= 0.5
+                if comp.isBypassed != b { comp.isBypassed = b }
+            case 1:
+                let v = max(-60.0, min(0.0, Double(value)))
+                if comp.thresholdDB != v { comp.thresholdDB = v }
+            case 2:
+                let v = max(1.0, min(20.0, Double(value)))
+                if comp.ratio != v { comp.ratio = v }
+            case 3:
+                let v = max(0.0, min(24.0, Double(value)))
+                if comp.kneeDB != v { comp.kneeDB = v }
+            case 4:
+                let v = max(0.2, min(200.0, Double(value)))
+                if comp.attackMs != v { comp.attackMs = v }
+            case 5:
+                let v = max(15.0, min(1_500.0, Double(value)))
+                if comp.releaseMs != v { comp.releaseMs = v }
+            case 6:
+                let v = max(20.0, min(600.0, Double(value)))
+                if comp.sidechainHPFHz != v { comp.sidechainHPFHz = v }
+            case 7:
+                let v = max(-12.0, min(24.0, Double(value)))
+                if comp.makeupDB != v { comp.makeupDB = v }
+            case 8:
+                let v = max(0.0, min(100.0, Double(value)))
+                if comp.mixPercent != v { comp.mixPercent = v }
+            default:
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Direct integer-indexed AU parameter read (zero allocations on RT thread).
+    public func readAUParameterFast(address: UInt64) -> Float? {
+        guard let target = resolveFast(address) else { return nil }
+        let strip = strips[target.stripIndex]
+        let rel = target.rel
+        if !target.isCompressor {
+            let eq = strip.eq
+            if rel == 0 { return eq.isBypassed ? 1.0 : 0.0 }
+            let bandCount = eq.bands.count
+            if rel >= 1 && rel <= 5 * bandCount {
+                let b = eq.bands[(rel - 1) / 5]
+                switch (rel - 1) % 5 {
+                case 0: return b.isEnabled ? 1.0 : 0.0
+                case 1: return Float(b.shape.rawValue)
+                case 2: return Float(b.frequencyHz)
+                case 3: return Float(b.gainDB)
+                case 4: return Float(b.q)
+                default: return nil
+                }
+            }
+            if rel == 1 + 5 * bandCount { return Float(eq.outputGainDB) }
+            return nil
+        } else {
+            let comp = strip.compressor
+            switch rel {
+            case 0: return comp.isBypassed ? 1.0 : 0.0
+            case 1: return Float(comp.thresholdDB)
+            case 2: return Float(comp.ratio)
+            case 3: return Float(comp.kneeDB)
+            case 4: return Float(comp.attackMs)
+            case 5: return Float(comp.releaseMs)
+            case 6: return Float(comp.sidechainHPFHz)
+            case 7: return Float(comp.makeupDB)
+            case 8: return Float(comp.mixPercent)
+            default: return nil
+            }
+        }
     }
 
     public func captureState() -> MicrophoneState {

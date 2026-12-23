@@ -111,4 +111,20 @@ import Testing
         let masterBypassPeak = masterBypassSpec[(col1k - 2)...(col1k + 2)].max() ?? -100.0
         #expect(abs(masterBypassPeak - rawPeak) < 0.5)
     }
+
+    @Test func fastAUParameterDispatchAndCCallbacksRoundTrip() {
+        let rack = MicrophoneRack(sampleRate: 48_000.0)
+        let raw = Unmanaged.passUnretained(rack).toOpaque()
+
+        // Strip 0 EQ band 0 gain (addr 1004) & Strip 1 Compressor ratio (addr 2202)
+        microphoneParameterCallback(raw, 1_004, 6.5)
+        microphoneParameterCallback(raw, 2_202, 4.2)
+
+        var outEQ: Float = 0
+        var outComp: Float = 0
+        #expect(microphoneReadParameterCallback(raw, 1_004, &outEQ) && abs(outEQ - 6.5) < 1e-4)
+        #expect(microphoneReadParameterCallback(raw, 2_202, &outComp) && abs(outComp - 4.2) < 1e-4)
+        #expect(!microphoneReadParameterCallback(raw, 999, &outEQ))
+        microphoneResetCallback(raw)
+    }
 }
