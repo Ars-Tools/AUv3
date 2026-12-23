@@ -3,6 +3,7 @@ import Foundation
 import Visualizers
 import PSP
 import Testing
+import simd
 @testable import Stage
 
 @Suite struct StageTests {
@@ -91,6 +92,84 @@ import Testing
         let mesh = scene.wireframe()
         #expect(mesh.vertices.count == 50)
         #expect(mesh.vertices.first == SIMD3<Float>(-0.5,-8.5,1))
+        #expect(scene.arrayAxisTriangles().isEmpty)
+    }
+
+    @Test func multiMicArrayAxisTranslationAndHorizontalRotation() throws {
+        // 1. Player Ears stereo: L=(0.48, -0.32, 1.18), R=(1.04, -0.32, 1.18) -> forward=(0, +1) into the piano
+        let playerEars = [SIMD3<Double>(0.48, -0.32, 1.18), SIMD3<Double>(1.04, -0.32, 1.18)]
+        let axis = try #require(MicrophoneArrayAxis(microphones: playerEars, plane: 0.80))
+        #expect(abs(axis.centroidXY.x - 0.76) < 1e-9)
+        #expect(abs(axis.centroidXY.y - (-0.32)) < 1e-9)
+        #expect(abs(axis.forwardXY.x - 0.0) < 1e-9)
+        #expect(abs(axis.forwardXY.y - 1.0) < 1e-9)
+
+        // Concert AB stereo: L=(1.74, 0.72, 1.30), R=(1.94, 1.49, 1.36) -> forward points -X into open lid
+        let concertAB = [SIMD3<Double>(1.74, 0.72, 1.30), SIMD3<Double>(1.94, 1.49, 1.36)]
+        let abAxis = try #require(MicrophoneArrayAxis(microphones: concertAB, plane: 0.80))
+        #expect(abAxis.forwardXY.x < -0.95)
+        #expect(abAxis.forwardXY.y > 0.20)
+
+        // 2-mic RecordingGeometry emits both spoke lines and 3D gizmo triangles
+        var room = RoomDesign()
+        room.enabled = false
+        let multiScene = RecordingGeometry(
+            layout: StageLayout(center: .zero),
+            room: room,
+            microphones: playerEars,
+            tint: .one,
+            plane: 0.80
+        )
+        #expect(multiScene.wireframe().vertices.count > 52)
+        #expect(!multiScene.arrayAxisTriangles().isEmpty)
+        #expect(multiScene.arrayAxisTriangles().count % 3 == 0)
+
+        // 2. Collective rigid translation clamps uniformly without squashing stereo spacing
+        let limits: [ClosedRange<Double>] = [-2.5...3.5, -2.5...3.5, 0.2...3.0]
+        let startBaseline = simd_distance(playerEars[0], playerEars[1])
+        let moved = try #require(
+            MicrophoneMove(
+                translatingAll: playerEars,
+                selectedIndex: 1,
+                by: SIMD3(5.0, 0.5, 0.2),
+                drag: StageDrag(),
+                limits: limits
+            )
+        )
+        #expect(moved.index == 1)
+        #expect(abs(moved.positions[1].x - 3.5) < 1e-9)
+        #expect(abs(moved.positions[0].x - (3.5 - startBaseline)) < 1e-9)
+        #expect(abs(simd_distance(moved.positions[0], moved.positions[1]) - startBaseline) < 1e-9)
+
+        // 3. Collective rigid horizontal rotation (+90 deg CCW around centroid): forward (0, 1) -> (-1, 0)
+        let rotated = try #require(
+            MicrophoneMove(
+                rotatingAll: playerEars,
+                selectedIndex: 0,
+                byAngleRadians: .pi / 2.0,
+                limits: limits
+            )
+        )
+        let rotAxis = try #require(MicrophoneArrayAxis(microphones: rotated.positions, plane: 0.80))
+        #expect(abs(rotAxis.centroidXY.x - axis.centroidXY.x) < 1e-9)
+        #expect(abs(rotAxis.centroidXY.y - axis.centroidXY.y) < 1e-9)
+        #expect(abs(rotAxis.forwardXY.x - (-1.0)) < 1e-6)
+        #expect(abs(rotAxis.forwardXY.y - 0.0) < 1e-6)
+        #expect(abs(simd_distance(rotated.positions[0], rotated.positions[1]) - startBaseline) < 1e-9)
+
+        // 4. Rigid rotation boundary clamping near wall preserves exact baseline length
+        let nearWall = [SIMD3<Double>(3.10, 0.0, 1.2), SIMD3<Double>(3.48, 0.80, 1.2)]
+        let wallBaseline = simd_distance(nearWall[0], nearWall[1])
+        let wallRotated = try #require(
+            MicrophoneMove(
+                rotatingAll: nearWall,
+                selectedIndex: 0,
+                byAngleRadians: -.pi / 2.0,
+                limits: limits
+            )
+        )
+        #expect(wallRotated.positions.allSatisfy { limits[0].contains($0.x) && limits[1].contains($0.y) })
+        #expect(abs(simd_distance(wallRotated.positions[0], wallRotated.positions[1]) - wallBaseline) < 1e-9)
     }
 
     @Test func eqSpectrumTapCapturesPreEQWhenBypassedAndPostEQWhenActive() {
