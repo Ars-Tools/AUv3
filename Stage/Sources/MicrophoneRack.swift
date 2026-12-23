@@ -137,6 +137,9 @@ public final class MicrophoneStrip: @unchecked Sendable {
                     var start = current + delta
                     var step = delta
                     vDSP_vrampmul(ch, 1, &start, &step, ch, 1, vDSP_Length(moving))
+                    if remaining == moving {
+                        ch[moving - 1] = gain
+                    }
                 }
                 if gain != 1 && moving < frames {
                     var g = gain
