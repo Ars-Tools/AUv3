@@ -20,15 +20,18 @@ public struct RoomPanel: View {
     private let applied: RoomDesign
     private let layout: StageLayout
     private let microphones: [SIMD3<Double>]
+    private let tint: ((Int, Int) -> Color)?
     private let apply: (RoomDesign) -> Void
     private let close: () -> Void
 
     public init(draft: Binding<RoomDesign>, applied: RoomDesign, layout: StageLayout,
-                microphones: [SIMD3<Double>], apply: @escaping (RoomDesign) -> Void, close: @escaping () -> Void) {
+                microphones: [SIMD3<Double>], tint: ((Int, Int) -> Color)? = nil,
+                apply: @escaping (RoomDesign) -> Void, close: @escaping () -> Void) {
         _draft = draft
         self.applied = applied
         self.layout = layout
         self.microphones = microphones
+        self.tint = tint
         self.apply = apply
         self.close = close
     }
@@ -77,7 +80,7 @@ public struct RoomPanel: View {
         let r = draft
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
-                RoomPlan(room: r, microphones: microphones, layout: layout)
+                RoomPlan(room: r, microphones: microphones, layout: layout, tint: tint)
                     .frame(width: 116, height: 86)
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Estimated RT60").font(.system(.callout, design: theme.surface.labelFontDesign)).foregroundStyle(theme.surface.secondaryText)
@@ -124,6 +127,7 @@ private struct RoomPlan: View {
     let room: RoomDesign
     let microphones: [SIMD3<Double>]
     let layout: StageLayout
+    let tint: ((Int, Int) -> Color)?
 
     var body: some View {
         Canvas { context, size in
@@ -139,9 +143,10 @@ private struct RoomPlan: View {
                                     width: rect.width * scale, height: rect.height * scale)
                 context.fill(Path(bounds), with: .color(theme.surface.primaryAccent))
             }
-            for m in microphones {
-                let dot = CGRect(x: (m.x - layout.center.x) * scale - 2, y: (layout.center.y - m.y) * scale - 2, width: 4, height: 4)
-                context.fill(Path(ellipseIn: dot), with: .color(theme.surface.secondaryAccent))
+            for (idx, m) in microphones.enumerated() {
+                let dot = CGRect(x: (m.x - layout.center.x) * scale - 2.2, y: (layout.center.y - m.y) * scale - 2.2, width: 4.4, height: 4.4)
+                let col = tint?(idx, microphones.count) ?? theme.surface.secondaryAccent
+                context.fill(Path(ellipseIn: dot), with: .color(col))
             }
         }.background(theme.surface.recessedWell, in: RoundedRectangle(cornerRadius: theme.surface.controlCornerRadius))
     }

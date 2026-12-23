@@ -34,7 +34,7 @@ public struct MicrophoneMove: Sendable {
     public init?(from microphones: [SIMD3<Double>], index: Int, to target: SIMD3<Double>, drag: StageDrag,
                  limits: [ClosedRange<Double>]) {
         guard limits.count == 3, microphones.indices.contains(index) else { return nil }
-        let group = drag.linked && microphones.count == 2 ? microphones.indices : index..<(index + 1)
+        let group = drag.linked && microphones.count > 1 ? microphones.indices : index..<(index + 1)
         var delta = (target - microphones[index]) * drag.sensitivity
         for axis in 0..<3 {
             guard delta[axis].isFinite else { return nil }

@@ -14,8 +14,10 @@ public struct MicrophoneChannelView: View {
     private let beginEdit, close: () -> Void
     private let setPattern: (Double) -> Void
     private let recordEdit: ([SingleEffectState], Int) -> Void
+    private let tint: ((Int, Int) -> Color)?
 
     public init(rack: MicrophoneRack, count: Int, selected: Int, revision: Int, patterns: [Double],
+                tint: ((Int, Int) -> Color)? = nil,
                 inspect: @escaping (Int) -> Void, beginEdit: @escaping () -> Void,
                 setPattern: @escaping (Double) -> Void, recordEdit: @escaping ([SingleEffectState], Int) -> Void,
                 close: @escaping () -> Void) {
@@ -24,6 +26,7 @@ public struct MicrophoneChannelView: View {
         self.selected = selected
         self.revision = revision
         self.patterns = patterns
+        self.tint = tint
         self.inspect = inspect
         self.beginEdit = beginEdit
         self.setPattern = setPattern
@@ -44,7 +47,7 @@ public struct MicrophoneChannelView: View {
                     ForEach(0..<count, id: \.self) { index in
                         Button(mic(index)) { inspect(index) }
                     }
-                } label: { MenuLabel(mic(i)).frame(width: 96) }.buttonStyle(.plain)
+                } label: { MenuLabel(mic(i), accent: tint?(i, count)).frame(width: 96) }.buttonStyle(.plain)
                 if count > 1 {
                     TabButton(title: "Link Processing", isSelected: rack.linked) {
                         beginEdit()
