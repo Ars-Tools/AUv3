@@ -15,8 +15,10 @@ public struct MicrophoneChannelView: View {
     private let setPattern: (Double) -> Void
     private let recordEdit: ([SingleEffectState], Int) -> Void
     private let tint: ((Int, Int) -> Color)?
+    private let titles: [String]?
 
     public init(rack: MicrophoneRack, count: Int, selected: Int, revision: Int, patterns: [Double],
+                titles: [String]? = nil,
                 tint: ((Int, Int) -> Color)? = nil,
                 inspect: @escaping (Int) -> Void, beginEdit: @escaping () -> Void,
                 setPattern: @escaping (Double) -> Void, recordEdit: @escaping ([SingleEffectState], Int) -> Void,
@@ -26,6 +28,7 @@ public struct MicrophoneChannelView: View {
         self.selected = selected
         self.revision = revision
         self.patterns = patterns
+        self.titles = titles
         self.tint = tint
         self.inspect = inspect
         self.beginEdit = beginEdit
@@ -107,6 +110,7 @@ public struct MicrophoneChannelView: View {
     }
 
     private func mic(_ i: Int) -> String {
-        count == 2 ? (i == 0 ? "Mic L" : "Mic R") : "Mic \(i + 1)"
+        if let titles, titles.indices.contains(i) { return titles[i] }
+        return count == 2 ? (i == 0 ? "Mic L" : "Mic R") : "Mic \(i + 1)"
     }
 }

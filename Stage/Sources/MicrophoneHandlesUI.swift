@@ -64,9 +64,11 @@ public struct MicrophoneHandles: View {
     private let inspect: (Int) -> Void
     private let commit: (MicrophoneMove?) -> Void
     private let tint: (Int, Int) -> Color
+    private let labels: [String]?
 
     public init(positions: [SIMD3<Double>], selection: Int, preview: GestureState<MicrophoneMove?>,
                 drag: StageDrag, projection: ViewportProjection, plane: Double, limits: [ClosedRange<Double>],
+                labels: [String]? = nil,
                 tint: @escaping (Int, Int) -> Color, inspect: @escaping (Int) -> Void,
                 commit: @escaping (MicrophoneMove?) -> Void) {
         microphones = positions
@@ -76,6 +78,7 @@ public struct MicrophoneHandles: View {
         self.projection = projection
         self.plane = plane
         self.limits = limits
+        self.labels = labels
         self.tint = tint
         self.inspect = inspect
         self.commit = commit
@@ -100,7 +103,7 @@ public struct MicrophoneHandles: View {
     @ViewBuilder
     private func micHandle(_ index: Int, position: SIMD3<Double>, projection: ViewportProjection, selected: Bool) -> some View {
         let stereo = microphones.count == 2
-        let label = stereo ? (index == 0 ? "L" : "R") : "M\(index + 1)"
+        let label = (labels?.indices.contains(index) == true) ? labels![index] : (stereo ? (index == 0 ? "L" : "R") : "M\(index + 1)")
         let color = tint(index, microphones.count)
         if let point = projection.point(position) {
             if let foot = projection.point(SIMD3(position.x, position.y, plane)) {

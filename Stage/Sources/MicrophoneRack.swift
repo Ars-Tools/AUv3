@@ -174,18 +174,65 @@ public final class MicrophoneRack: @unchecked Sendable {
     }
     @ObservationIgnored private let linkedRT = Atomic<Bool>(true)
     @ObservationIgnored private let bypassedRT = Atomic<Bool>(false)
+    @ObservationIgnored private let lfeMaskRT = Atomic<UInt32>(0)
+    @ObservationIgnored private let lfeResetMaskRT = Atomic<UInt32>(0)
+    @ObservationIgnored private let lfeCoeffs: UnsafeMutablePointer<Double>
+    @ObservationIgnored private let lfeStates: UnsafeMutablePointer<SIMD4<Double>>
 
     public init(sampleRate: Double = 48_000) {
-        strips = (0..<RoomTransfer.maxReceivers).map { _ in MicrophoneStrip(rate: sampleRate) }
+        let cap = RoomTransfer.maxReceivers
+        strips = (0..<cap).map { _ in MicrophoneStrip(rate: sampleRate) }
+        lfeCoeffs = .allocate(capacity: 5)
+        lfeCoeffs.initialize(repeating: 0, count: 5)
+        lfeStates = .allocate(capacity: cap)
+        lfeStates.initialize(repeating: .zero, count: cap)
+        Self.writeLFE120HzCoeffs(sampleRate: sampleRate, into: lfeCoeffs)
+    }
+
+    deinit {
+        lfeCoeffs.deallocate()
+        lfeStates.deallocate()
+    }
+
+    private static func writeLFE120HzCoeffs(sampleRate: Double, into dst: UnsafeMutablePointer<Double>) {
+        let fs = max(8_000.0, sampleRate)
+        let w0 = 2.0 * .pi * min(120.0, 0.40 * fs) / fs
+        let c = cos(w0)
+        let alpha = sin(w0) * 0.7071067811865475
+        let invA0 = 1.0 / (1.0 + alpha)
+        let b1 = (1.0 - c) * invA0
+        let b0 = 0.5 * b1
+        dst[0] = b0
+        dst[1] = b1
+        dst[2] = b0
+        dst[3] = (-2.0 * c) * invA0
+        dst[4] = (1.0 - alpha) * invA0
+    }
+
+    /// Sets the CoreAudio `.1` LFE channel bitmask (`0` for Stereo or Discrete N-channel; bit `c` for `LFEScreen`/`LFE2`).
+    /// Marked channels pass through a zero-allocation 4th-order Linkwitz–Riley 120 Hz subwoofer low-pass filter.
+    public func setLFEChannelMask(_ mask: UInt32) {
+        let prev = lfeMaskRT.exchange(mask, ordering: .acquiringAndReleasing)
+        let newlyEnabled = mask & ~prev
+        if newlyEnabled != 0 {
+            _ = lfeResetMaskRT.bitwiseOr(newlyEnabled, ordering: .acquiringAndReleasing)
+        }
+    }
+
+    public var lfeChannelMask: UInt32 {
+        lfeMaskRT.load(ordering: .acquiring)
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int = 2, maxFrames: Int = 4096) {
+        Self.writeLFE120HzCoeffs(sampleRate: sampleRate, into: lfeCoeffs)
+        _ = lfeResetMaskRT.store(0xFFFF_FFFF, ordering: .releasing)
         for (i, strip) in strips.enumerated() {
             strip.prepare(sampleRate, i == 0 ? maxChannels : 1, maxFrames)
         }
     }
 
     public func reset() {
+        _ = lfeResetMaskRT.store(0xFFFF_FFFF, ordering: .releasing)
         for strip in strips {
             strip.eq.reset()
             strip.compressor.reset()
@@ -206,8 +253,39 @@ public final class MicrophoneRack: @unchecked Sendable {
         linked = value
     }
 
+    @inline(__always)
+    private func applyLFELowPassIfNeeded(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
+        let mask = lfeMaskRT.load(ordering: .acquiring)
+        guard mask != 0 else { return }
+        let resetBits = lfeResetMaskRT.exchange(0, ordering: .acquiringAndReleasing)
+        let b0 = lfeCoeffs[0], b1 = lfeCoeffs[1], b2 = lfeCoeffs[2]
+        let a1 = lfeCoeffs[3], a2 = lfeCoeffs[4]
+        let limit = min(channels.count, strips.count)
+        for c in 0..<limit {
+            let bit: UInt32 = 1 << UInt32(c)
+            if (resetBits & bit) != 0 {
+                lfeStates[c] = .zero
+            }
+            guard (mask & bit) != 0 else { continue }
+            let buf = channels[c]
+            var st = lfeStates[c]
+            for f in 0..<frameCount {
+                let x = Double(buf[f])
+                let y1 = b0 * x + st[0]
+                st[0] = b1 * x - a1 * y1 + st[1]
+                st[1] = b2 * x - a2 * y1
+                let y2 = b0 * y1 + st[2]
+                st[2] = b1 * y1 - a1 * y2 + st[3]
+                st[3] = b2 * y1 - a2 * y2
+                buf[f] = Float(y2)
+            }
+            lfeStates[c] = st
+        }
+    }
+
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
         guard frameCount > 0, let base = channels.baseAddress, channels.count <= strips.count else { return }
+        applyLFELowPassIfNeeded(channels: channels, frameCount: frameCount)
         let isLinked = linkedRT.load(ordering: .acquiring)
         if bypassedRT.load(ordering: .acquiring) {
             if isLinked {
