@@ -132,18 +132,23 @@ public final class MicrophoneStrip: @unchecked Sendable {
         if remaining > 0 || gain != 1 {
             let moving = min(remaining, frames)
             let delta = remaining > 0 ? (gain - current) / Float(remaining) : 0
+            let finishesThisBlock = remaining > 0 && remaining == moving
+            let rampLen = finishesThisBlock ? (moving - 1) : moving
+            let steadyStart = finishesThisBlock ? (moving - 1) : moving
             for ch in channels {
-                if moving > 0 {
+                if rampLen > 0 {
                     var start = current + delta
                     var step = delta
-                    vDSP_vrampmul(ch, 1, &start, &step, ch, 1, vDSP_Length(moving))
-                    if remaining == moving {
-                        ch[moving - 1] = gain
-                    }
+                    vDSP_vrampmul(ch, 1, &start, &step, ch, 1, vDSP_Length(rampLen))
                 }
-                if gain != 1 && moving < frames {
+                if gain != 1 && steadyStart < frames {
                     var g = gain
-                    vDSP_vsmul(ch.advanced(by: moving), 1, &g, ch.advanced(by: moving), 1, vDSP_Length(frames - moving))
+                    vDSP_vsmul(
+                        ch.advanced(by: steadyStart), 1,
+                        &g,
+                        ch.advanced(by: steadyStart), 1,
+                        vDSP_Length(frames - steadyStart)
+                    )
                 }
             }
             remaining -= moving
