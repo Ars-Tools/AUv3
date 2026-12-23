@@ -36,6 +36,7 @@ let package = Package(
             name: "Stage",
             dependencies: [
                 "Effector", "EQ", "Dynamics",
+                .product(name: "MUTE.FSP", package: "mute"),
                 .product(name: "MUTE.PSP", package: "mute"),
                 .product(name: "MUGE.Viewport", package: "muge"),
                 .product(name: "MUIE.Style", package: "muie"),

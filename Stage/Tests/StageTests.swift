@@ -18,12 +18,13 @@ import Testing
     @Test func channelIsolation() throws {
         let rack = MicrophoneRack()
         rack.prepare(sampleRate: 48000, maxChannels: 3, maxFrames: 512)
+        rack.dcCutEnabled = false
         rack.setLinked(false, from: 0)
         rack.strips[2].gainDB = -6
         let state = try JSONEncoder().encode(rack.captureState())
         rack.resetAllToCleanDefaults()
         rack.applyState(try JSONDecoder().decode(MicrophoneState.self, from: state))
-        #expect(!rack.linked && rack.strips[2].gainDB == -6)
+        #expect(!rack.linked && !rack.dcCutEnabled && rack.strips[2].gainDB == -6)
         let samples = UnsafeMutablePointer<Float>.allocate(capacity: 1536)
         defer { samples.deallocate() }
         samples.initialize(repeating: 1, count: 1536)
@@ -32,6 +33,54 @@ import Testing
         }
         #expect(samples[0] == 1 && samples[1023] == 1)
         #expect(abs(samples[1535] - 0.501187) < 0.00001)
+    }
+
+    @Test func dcCutAndLFESafetyLPFWithOptOut() {
+        let sr = 48_000.0
+        let rack = MicrophoneRack(sampleRate: sr)
+        rack.prepare(sampleRate: sr, maxChannels: 6, maxFrames: 2_048)
+        // Channel 3 = LFE (5.1 layout: L, R, C, LFE, Ls, Rs)
+        rack.setLFEChannelMask(1 << 3)
+        rack.bypassed = true // Even when EQ/Comp are bypassed, DC Cut and LFE Safety LPF protect outputs.
+
+        let frames = 16_384
+        var buffers = (0..<6).map { _ in [Float](repeating: 0, count: frames) }
+        for f in 0..<frames {
+            let t = Double(f) / sr
+            let dcAndSubAndHigh = Float(0.35 + 0.25 * sin(2.0 * .pi * 45.0 * t) + 0.25 * sin(2.0 * .pi * 1_200.0 * t))
+            for ch in 0..<6 {
+                buffers[ch][f] = dcAndSubAndHigh
+            }
+        }
+
+        buffers.withUnsafeMutableBufferPointer { outer in
+            let ptrs = (0..<6).map { outer[$0].withUnsafeMutableBufferPointer { $0.baseAddress! } }
+            ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: frames) }
+        }
+
+        // Settle over final 4096 frames:
+        let tailRange = (frames - 4_096)..<frames
+        let lMean = buffers[0][tailRange].reduce(0, +) / Float(tailRange.count)
+        let lRMS = sqrt(buffers[0][tailRange].reduce(0) { $0 + $1 * $1 } / Float(tailRange.count))
+        let lfeMean = buffers[3][tailRange].reduce(0, +) / Float(tailRange.count)
+        let lfeRMS = sqrt(buffers[3][tailRange].reduce(0) { $0 + $1 * $1 } / Float(tailRange.count))
+
+        // Full-range L: DC bias stripped (~0), both 45 Hz and 1.2 kHz preserved (RMS ~ sqrt(0.25^2/2 * 2) = 0.25)
+        #expect(abs(lMean) < 0.015)
+        #expect(lRMS > 0.23 && lRMS < 0.27)
+        // LFE ch3: DC bias stripped AND 1.2 kHz attenuated by > 45 dB, leaving only 45 Hz (RMS ~ 0.25 / sqrt(2) = 0.1768)
+        #expect(abs(lfeMean) < 0.015)
+        #expect(lfeRMS > 0.16 && lfeRMS < 0.19)
+
+        // Opt-out both filters -> bit-exact pass-through
+        rack.dcCutEnabled = false
+        rack.lfeSafetyLPFEnabled = false
+        var passthrough = (0..<6).map { _ in [Float](repeating: 0.42, count: 256) }
+        passthrough.withUnsafeMutableBufferPointer { outer in
+            let ptrs = (0..<6).map { outer[$0].withUnsafeMutableBufferPointer { $0.baseAddress! } }
+            ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: 256) }
+        }
+        #expect(passthrough[0][255] == 0.42 && passthrough[3][255] == 0.42)
     }
 
     @Test func geometryUsesSceneCoordinates() {

@@ -1,3 +1,4 @@
+import Accelerate
 import AudioToolbox
 import Dynamics
 import EQ
@@ -27,10 +28,19 @@ public struct MicrophoneState: Codable, Equatable, Sendable {
     public var modules: [SingleEffectState]
     public var independent: [[SingleEffectState]]?
     public var gainsDB: [Double]?
+    public var dcCutEnabled: Bool?
+    public var lfeSafetyLPFEnabled: Bool?
 
-    public init(masterBypassed: Bool = false, modules: [SingleEffectState] = []) {
+    public init(
+        masterBypassed: Bool = false,
+        modules: [SingleEffectState] = [],
+        dcCutEnabled: Bool? = nil,
+        lfeSafetyLPFEnabled: Bool? = nil
+    ) {
         self.masterBypassed = masterBypassed
         self.modules = modules
+        self.dcCutEnabled = dcCutEnabled
+        self.lfeSafetyLPFEnabled = lfeSafetyLPFEnabled
     }
 }
 
@@ -123,9 +133,14 @@ public final class MicrophoneStrip: @unchecked Sendable {
             let moving = min(remaining, frames)
             let delta = remaining > 0 ? (gain - current) / Float(remaining) : 0
             for ch in channels {
-                for f in 0..<moving { ch[f] *= current + Float(f + 1) * delta }
-                if gain != 1 {
-                    for f in moving..<frames { ch[f] *= gain }
+                if moving > 0 {
+                    var start = current + delta
+                    var step = delta
+                    vDSP_vrampmul(ch, 1, &start, &step, ch, 1, vDSP_Length(moving))
+                }
+                if gain != 1 && moving < frames {
+                    var g = gain
+                    vDSP_vsmul(ch.advanced(by: moving), 1, &g, ch.advanced(by: moving), 1, vDSP_Length(frames - moving))
                 }
             }
             remaining -= moving
@@ -172,67 +187,42 @@ public final class MicrophoneRack: @unchecked Sendable {
     public var bypassed = false {
         didSet { bypassedRT.store(bypassed, ordering: .releasing) }
     }
+    /// Removes subsonic/DC bias (`8 Hz` 2nd-order Butterworth HPF via `vDSP_biquadmD`) ahead of EQ and compression.
+    public var dcCutEnabled = true {
+        didSet { inputFilter.setDCCutEnabled(dcCutEnabled) }
+    }
+    /// Applies a `120 Hz` 4th-order Linkwitz–Riley subwoofer safety low-pass filter on `.1` LFE channels ahead of EQ and compression.
+    public var lfeSafetyLPFEnabled = true {
+        didSet { inputFilter.setLFESafetyLPFEnabled(lfeSafetyLPFEnabled) }
+    }
+    public private(set) var lfeChannelMask: UInt32 = 0
     @ObservationIgnored private let linkedRT = Atomic<Bool>(true)
     @ObservationIgnored private let bypassedRT = Atomic<Bool>(false)
-    @ObservationIgnored private let lfeMaskRT = Atomic<UInt32>(0)
-    @ObservationIgnored private let lfeResetMaskRT = Atomic<UInt32>(0)
-    @ObservationIgnored private let lfeCoeffs: UnsafeMutablePointer<Double>
-    @ObservationIgnored private let lfeStates: UnsafeMutablePointer<SIMD4<Double>>
+    @ObservationIgnored private let inputFilter: StageInputFilterBank
 
     public init(sampleRate: Double = 48_000) {
         let cap = RoomTransfer.maxReceivers
         strips = (0..<cap).map { _ in MicrophoneStrip(rate: sampleRate) }
-        lfeCoeffs = .allocate(capacity: 5)
-        lfeCoeffs.initialize(repeating: 0, count: 5)
-        lfeStates = .allocate(capacity: cap)
-        lfeStates.initialize(repeating: .zero, count: cap)
-        Self.writeLFE120HzCoeffs(sampleRate: sampleRate, into: lfeCoeffs)
-    }
-
-    deinit {
-        lfeCoeffs.deallocate()
-        lfeStates.deallocate()
-    }
-
-    private static func writeLFE120HzCoeffs(sampleRate: Double, into dst: UnsafeMutablePointer<Double>) {
-        let fs = max(8_000.0, sampleRate)
-        let w0 = 2.0 * .pi * min(120.0, 0.40 * fs) / fs
-        let c = cos(w0)
-        let alpha = sin(w0) * 0.7071067811865475
-        let invA0 = 1.0 / (1.0 + alpha)
-        let b1 = (1.0 - c) * invA0
-        let b0 = 0.5 * b1
-        dst[0] = b0
-        dst[1] = b1
-        dst[2] = b0
-        dst[3] = (-2.0 * c) * invA0
-        dst[4] = (1.0 - alpha) * invA0
+        inputFilter = StageInputFilterBank(sampleRate: sampleRate, maxChannels: cap)
     }
 
     /// Sets the CoreAudio `.1` LFE channel bitmask (`0` for Stereo or Discrete N-channel; bit `c` for `LFEScreen`/`LFE2`).
-    /// Marked channels pass through a zero-allocation 4th-order Linkwitz–Riley 120 Hz subwoofer low-pass filter.
     public func setLFEChannelMask(_ mask: UInt32) {
-        let prev = lfeMaskRT.exchange(mask, ordering: .acquiringAndReleasing)
-        let newlyEnabled = mask & ~prev
-        if newlyEnabled != 0 {
-            _ = lfeResetMaskRT.bitwiseOr(newlyEnabled, ordering: .acquiringAndReleasing)
+        if lfeChannelMask != mask {
+            lfeChannelMask = mask
         }
-    }
-
-    public var lfeChannelMask: UInt32 {
-        lfeMaskRT.load(ordering: .acquiring)
+        inputFilter.setLFEChannelMask(mask)
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int = 2, maxFrames: Int = 4096) {
-        Self.writeLFE120HzCoeffs(sampleRate: sampleRate, into: lfeCoeffs)
-        _ = lfeResetMaskRT.store(0xFFFF_FFFF, ordering: .releasing)
+        inputFilter.prepare(sampleRate: sampleRate, maxChannels: min(strips.count, max(1, maxChannels)))
         for (i, strip) in strips.enumerated() {
             strip.prepare(sampleRate, i == 0 ? maxChannels : 1, maxFrames)
         }
     }
 
     public func reset() {
-        _ = lfeResetMaskRT.store(0xFFFF_FFFF, ordering: .releasing)
+        inputFilter.requestReset()
         for strip in strips {
             strip.eq.reset()
             strip.compressor.reset()
@@ -253,39 +243,9 @@ public final class MicrophoneRack: @unchecked Sendable {
         linked = value
     }
 
-    @inline(__always)
-    private func applyLFELowPassIfNeeded(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        let mask = lfeMaskRT.load(ordering: .acquiring)
-        guard mask != 0 else { return }
-        let resetBits = lfeResetMaskRT.exchange(0, ordering: .acquiringAndReleasing)
-        let b0 = lfeCoeffs[0], b1 = lfeCoeffs[1], b2 = lfeCoeffs[2]
-        let a1 = lfeCoeffs[3], a2 = lfeCoeffs[4]
-        let limit = min(channels.count, strips.count)
-        for c in 0..<limit {
-            let bit: UInt32 = 1 << UInt32(c)
-            if (resetBits & bit) != 0 {
-                lfeStates[c] = .zero
-            }
-            guard (mask & bit) != 0 else { continue }
-            let buf = channels[c]
-            var st = lfeStates[c]
-            for f in 0..<frameCount {
-                let x = Double(buf[f])
-                let y1 = b0 * x + st[0]
-                st[0] = b1 * x - a1 * y1 + st[1]
-                st[1] = b2 * x - a2 * y1
-                let y2 = b0 * y1 + st[2]
-                st[2] = b1 * y1 - a1 * y2 + st[3]
-                st[3] = b2 * y1 - a2 * y2
-                buf[f] = Float(y2)
-            }
-            lfeStates[c] = st
-        }
-    }
-
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
         guard frameCount > 0, let base = channels.baseAddress, channels.count <= strips.count else { return }
-        applyLFELowPassIfNeeded(channels: channels, frameCount: frameCount)
+        inputFilter.process(channels: channels, frameCount: frameCount)
         let isLinked = linkedRT.load(ordering: .acquiring)
         if bypassedRT.load(ordering: .acquiring) {
             if isLinked {
@@ -498,7 +458,12 @@ public final class MicrophoneRack: @unchecked Sendable {
     }
 
     public func captureState() -> MicrophoneState {
-        var state = MicrophoneState(masterBypassed: bypassed, modules: strips[0].capture())
+        var state = MicrophoneState(
+            masterBypassed: bypassed,
+            modules: strips[0].capture(),
+            dcCutEnabled: dcCutEnabled,
+            lfeSafetyLPFEnabled: lfeSafetyLPFEnabled
+        )
         if !linked { state.independent = strips.dropFirst().map { $0.capture() } }
         state.gainsDB = strips.prefix(linked ? 1 : strips.count).map(\.gainDB)
         return state
@@ -515,5 +480,7 @@ public final class MicrophoneRack: @unchecked Sendable {
         }
         linked = state?.independent == nil
         bypassed = state?.masterBypassed ?? false
+        dcCutEnabled = state?.dcCutEnabled ?? true
+        lfeSafetyLPFEnabled = state?.lfeSafetyLPFEnabled ?? true
     }
 }

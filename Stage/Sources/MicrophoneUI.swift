@@ -44,6 +44,8 @@ public struct MicrophoneChannelView: View {
         let i = min(count - 1, max(0, selected))
         let strip = rack.strips[rack.linked ? 0 : i]
         let focused = patterns.indices.contains(i) && patterns[i] > 0.5
+        let visibleMask: UInt32 = count >= 32 ? 0xFFFF_FFFF : ((1 << UInt32(count)) - 1)
+        let hasLFE = (rack.lfeChannelMask & visibleMask) != 0
         VStack(spacing: 12) {
             HStack(spacing: 10) {
                 Menu {
@@ -57,10 +59,20 @@ public struct MicrophoneChannelView: View {
                         rack.setLinked(!rack.linked, from: i)
                     }.help("Link gain, EQ and compression using the selected microphone")
                 }
+                TabButton(title: "DC Cut", isSelected: rack.dcCutEnabled) {
+                    beginEdit()
+                    rack.dcCutEnabled.toggle()
+                }.help("8 Hz Butterworth high-pass filter removing subsonic DC bias ahead of EQ and compression")
+                if hasLFE {
+                    TabButton(title: "LFE 120 Hz", isSelected: rack.lfeSafetyLPFEnabled) {
+                        beginEdit()
+                        rack.lfeSafetyLPFEnabled.toggle()
+                    }.help("120 Hz Linkwitz–Riley subwoofer safety low-pass filter on LFE channels. Turn off when chaining an external DAW crossover.")
+                }
                 TabButton(title: "Bypass All", isSelected: rack.bypassed) {
                     beginEdit()
                     rack.bypassed.toggle()
-                }
+                }.help("Bypass EQ and compression (keeps DC Cut and LFE 120 Hz settings)")
                 Spacer()
                 PushButton("Stage", icon: "xmark") { close() }
             }
