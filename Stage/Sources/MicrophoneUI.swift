@@ -42,6 +42,10 @@ public struct MicrophoneChannelView: View {
 
     public var body: some View {
         let i = min(count - 1, max(0, selected))
+        let isLinkedAll = rack.linked && count > 1
+        let scopeColor: Color = isLinkedAll
+            ? theme.surface.primaryAccent
+            : (tint?(i, count) ?? theme.surface.secondaryAccent)
         let strip = rack.strips[rack.linked ? 0 : i]
         let focused = patterns.indices.contains(i) && patterns[i] > 0.5
         let visibleMask: UInt32 = count >= 32 ? 0xFFFF_FFFF : ((1 << UInt32(count)) - 1)
@@ -49,15 +53,43 @@ public struct MicrophoneChannelView: View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
                 Menu {
-                    ForEach(0..<count, id: \.self) { index in
-                        Button(mic(index)) { inspect(index) }
+                    if count > 1 {
+                        Button {
+                            if !rack.linked {
+                                beginEdit()
+                                rack.setLinked(true, from: i)
+                            }
+                        } label: {
+                            HStack {
+                                Text("All Mics")
+                                if rack.linked { Image(systemName: "checkmark") }
+                            }
+                        }
+                        Divider()
                     }
-                } label: { MenuLabel(mic(i), accent: tint?(i, count)).frame(width: 96) }.buttonStyle(.plain)
+                    ForEach(0..<count, id: \.self) { index in
+                        Button {
+                            if rack.linked && count > 1 {
+                                beginEdit()
+                                rack.setLinked(false, from: index)
+                            }
+                            inspect(index)
+                        } label: {
+                            HStack {
+                                Text(mic(index))
+                                if !isLinkedAll && index == i { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    MenuLabel(isLinkedAll ? "All Mics" : mic(i), accent: scopeColor).frame(width: 102)
+                }
+                .buttonStyle(.plain)
                 if count > 1 {
                     TabButton(title: "Link Processing", isSelected: rack.linked) {
                         beginEdit()
                         rack.setLinked(!rack.linked, from: i)
-                    }.help("Link gain, EQ and compression using the selected microphone")
+                    }.help("Link gain, EQ and compression across all microphones")
                 }
                 TabButton(title: "DC Cut", isSelected: rack.dcCutEnabled) {
                     beginEdit()
@@ -79,19 +111,20 @@ public struct MicrophoneChannelView: View {
             HStack(spacing: 12) {
                 Controls.Slider(title: "Gain", value: Bindable(strip).gainDB, range: -36...12,
                                 valueText: String(format: "%+.1f dB", strip.gainDB),
+                                accent: scopeColor,
                                 onBeginEdit: { beginEdit() })
                 Menu {
                     Button("Omni") { setPattern(0) }
                     Button("Cardioid") { setPattern(1) }
                 } label: {
-                    MenuLabel(focused ? "Room · Cardioid" : "Room · Omni").frame(width: 160)
+                    MenuLabel(focused ? "Room · Cardioid" : "Room · Omni", accent: tint?(i, count)).frame(width: 160)
                 }.buttonStyle(.plain).help("Pickup of room reflections at the selected mic, aimed at the source")
-                TabButton(title: "EQ", isSelected: !compressorSelected) { compressorSelected = false }
-                TabButton(title: "Comp", isSelected: compressorSelected) { compressorSelected = true }
+                TabButton(title: "EQ", isSelected: !compressorSelected, accent: scopeColor) { compressorSelected = false }
+                TabButton(title: "Comp", isSelected: compressorSelected, accent: scopeColor) { compressorSelected = true }
             }
             ViewThatFits(in: .vertical) {
-                controls(strip).fixedSize(horizontal: false, vertical: true)
-                ScrollView { controls(strip) }
+                controls(strip, accent: scopeColor).fixedSize(horizontal: false, vertical: true)
+                ScrollView { controls(strip, accent: scopeColor) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .onChange(of: strip.capture()) { previous, _ in
@@ -113,11 +146,17 @@ public struct MicrophoneChannelView: View {
         .background(theme.surface.canvasBackground)
     }
 
-    @ViewBuilder private func controls(_ strip: MicrophoneStrip) -> some View {
+    @ViewBuilder private func controls(_ strip: MicrophoneStrip, accent: Color) -> some View {
         if compressorSelected {
-            CompressorView(compressor: strip.compressor)
+            CompressorView(compressor: strip.compressor, accent: accent)
         } else {
-            ParametricEQView(eq: strip.eq, plotMinHeight: 148, plotMaxHeight: 206, isMasterBypassed: rack.bypassed)
+            ParametricEQView(
+                eq: strip.eq,
+                plotMinHeight: 148,
+                plotMaxHeight: 206,
+                isMasterBypassed: rack.bypassed,
+                accent: accent
+            )
         }
     }
 

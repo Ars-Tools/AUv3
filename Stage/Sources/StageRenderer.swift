@@ -160,8 +160,13 @@ public struct RecordingGeometry: Equatable, Sendable {
             0.90
         )
         let ringColor = SIMD4<Float>(axisColor.x, axisColor.y, axisColor.z, 0.55)
-        let vectorColor = SIMD4<Float>(0.36, 0.80, 0.98, 0.92)
-        let arcColor = SIMD4<Float>(0.36, 0.80, 0.98, 0.48)
+        let vectorColor = SIMD4<Float>(
+            min(1.0, tint.x * 1.15 + 0.08),
+            min(1.0, tint.y * 1.12 + 0.06),
+            min(1.0, tint.z * 1.04 + 0.04),
+            0.94
+        )
+        let arcColor = SIMD4<Float>(vectorColor.x, vectorColor.y, vectorColor.z, 0.48)
 
         func addQuad(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ d: SIMD3<Float>, _ col: SIMD4<Float>) {
             tris.append(ColoredVertex(position: a, color: col))

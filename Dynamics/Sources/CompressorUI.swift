@@ -11,10 +11,12 @@ import SwiftUI
 
 public struct CompressorView: View {
     @Bindable public var compressor: Compressor
+    public var accent: Color?
     @Environment(\.instrumentTheme) private var theme
 
-    public init(compressor: Compressor) {
+    public init(compressor: Compressor, accent: Color? = nil) {
         self.compressor = compressor
+        self.accent = accent
     }
 
     public var body: some View {
@@ -26,6 +28,7 @@ public struct CompressorView: View {
                 EffectHeaderBar(
                     title: compressor.effectName,
                     isBypassed: $compressor.isBypassed,
+                    accent: accent,
                     accentRole: .tertiary,
                     onReset: { compressor.resetDefaults() }
                 )
@@ -35,7 +38,7 @@ public struct CompressorView: View {
                     Text("GAIN REDUCTION")
                         .font(.system(size: 8.5, weight: .bold, design: s.labelFontDesign))
                         .foregroundStyle(s.secondaryText)
-                    SignalMeter(value: grNorm, accent: s.tertiaryAccent)
+                    SignalMeter(value: grNorm, accent: accent ?? s.tertiaryAccent)
                         .frame(height: 12)
                     Text(String(format: "−%.1f dB", compressor.currentGainReductionDB))
                         .font(.system(size: 9.5, weight: .bold, design: s.readoutFontDesign))
@@ -50,6 +53,7 @@ public struct CompressorView: View {
                         range: -60.0...0.0,
                         defaultValue: -18.0,
                         valueString: String(format: "%.1f dB", compressor.thresholdDB),
+                        accent: accent,
                         accentRole: .tertiary,
                         size: 34
                     )
@@ -59,6 +63,7 @@ public struct CompressorView: View {
                         mapping: .logarithmic(1.0...20.0),
                         defaultValue: 3.0,
                         valueString: String(format: "%.1f:1", compressor.ratio),
+                        accent: accent,
                         accentRole: .tertiary,
                         size: 34
                     )
@@ -68,6 +73,7 @@ public struct CompressorView: View {
                         range: 0.0...24.0,
                         defaultValue: 6.0,
                         valueString: String(format: "%.1f dB", compressor.kneeDB),
+                        accent: accent,
                         accentRole: .tertiary,
                         size: 34
                     )
@@ -77,6 +83,7 @@ public struct CompressorView: View {
                         mapping: .logarithmic(0.2...200.0),
                         defaultValue: 12.0,
                         valueString: String(format: "%.1f ms", compressor.attackMs),
+                        accent: accent,
                         accentRole: .secondary,
                         size: 34
                     )
@@ -86,6 +93,7 @@ public struct CompressorView: View {
                         mapping: .logarithmic(15.0...1_500.0),
                         defaultValue: 140.0,
                         valueString: String(format: "%.0f ms", compressor.releaseMs),
+                        accent: accent,
                         accentRole: .secondary,
                         size: 34
                     )
@@ -95,6 +103,7 @@ public struct CompressorView: View {
                         mapping: .logarithmic(20.0...600.0),
                         defaultValue: 90.0,
                         valueString: String(format: "%.0f Hz", compressor.sidechainHPFHz),
+                        accent: accent,
                         accentRole: .secondary,
                         size: 34
                     )
@@ -104,6 +113,7 @@ public struct CompressorView: View {
                         range: -12.0...24.0,
                         defaultValue: 2.0,
                         valueString: String(format: "%+.1f dB", compressor.makeupDB),
+                        accent: accent,
                         size: 34
                     )
                     Knob(
@@ -112,6 +122,7 @@ public struct CompressorView: View {
                         range: 0.0...100.0,
                         defaultValue: 100.0,
                         valueString: String(format: "%.0f %%", compressor.mixPercent),
+                        accent: accent,
                         size: 34
                     )
                 }

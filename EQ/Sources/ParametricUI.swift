@@ -15,18 +15,21 @@ public struct ParametricEQView: View {
     public var plotMinHeight: CGFloat
     public var plotMaxHeight: CGFloat
     public var isMasterBypassed: Bool
+    public var accent: Color?
     @State private var selectedBandIndex: Int = 0
 
     public init(
         eq: ParametricEQ,
         plotMinHeight: CGFloat = 128,
         plotMaxHeight: CGFloat = 220,
-        isMasterBypassed: Bool = false
+        isMasterBypassed: Bool = false,
+        accent: Color? = nil
     ) {
         self.eq = eq
         self.plotMinHeight = plotMinHeight
         self.plotMaxHeight = plotMaxHeight
         self.isMasterBypassed = isMasterBypassed
+        self.accent = accent
     }
 
     private func role(for idx: Int) -> AccentRole {
@@ -46,6 +49,7 @@ public struct ParametricEQView: View {
                 EffectHeaderBar(
                     title: eq.effectName,
                     isBypassed: $eq.isBypassed,
+                    accent: accent,
                     onReset: { eq.resetDefaults() }
                 )
 
@@ -93,6 +97,7 @@ public struct ParametricEQView: View {
                         spectrumDBRange: -84.0 ... -3.0,
                         isSpectrumActive: !effectivelyBypassed,
                         isBypassed: effectivelyBypassed,
+                        curveAccent: accent,
                         onSelectHandle: { idx in
                             if eq.bands.indices.contains(idx) {
                                 selectedBandIndex = idx
@@ -109,6 +114,7 @@ public struct ParametricEQView: View {
                             TabButton(
                                 title: "B\(idx + 1)",
                                 isSelected: safeIdx == idx,
+                                accent: accent,
                                 accentRole: role(for: idx)
                             ) {
                                 selectedBandIndex = idx
@@ -121,6 +127,7 @@ public struct ParametricEQView: View {
                         TabButton(
                             title: band.isEnabled ? "On" : "Off",
                             isSelected: band.isEnabled,
+                            accent: accent,
                             accentRole: role(for: safeIdx)
                         ) {
                             eq.bands[safeIdx].isEnabled.toggle()
@@ -133,7 +140,7 @@ public struct ParametricEQView: View {
                                 }
                             }
                         } label: {
-                            MenuLabel(band.shape.label, accentRole: role(for: safeIdx))
+                            MenuLabel(band.shape.label, accent: accent, accentRole: role(for: safeIdx))
                                 .frame(width: 96)
                         }
                         .buttonStyle(.plain)
@@ -156,6 +163,7 @@ public struct ParametricEQView: View {
                                 valueString: b.frequencyHz >= 1_000
                                     ? String(format: "%.2f kHz", b.frequencyHz * 0.001)
                                     : String(format: "%.0f Hz", b.frequencyHz),
+                                accent: accent,
                                 accentRole: role(for: safeIdx),
                                 size: 34
                             )
@@ -169,6 +177,7 @@ public struct ParametricEQView: View {
                                 range: -24.0...24.0,
                                 defaultValue: 0.0,
                                 valueString: String(format: "%+.1f dB", b.gainDB),
+                                accent: accent,
                                 accentRole: role(for: safeIdx),
                                 size: 34
                             )
@@ -183,6 +192,7 @@ public struct ParametricEQView: View {
                                 mapping: .logarithmic(0.10...18.0),
                                 defaultValue: 0.7071,
                                 valueString: String(format: "%.2f", b.q),
+                                accent: accent,
                                 accentRole: role(for: safeIdx),
                                 size: 34
                             )
@@ -193,6 +203,7 @@ public struct ParametricEQView: View {
                                 range: -24.0...24.0,
                                 defaultValue: 0.0,
                                 valueString: String(format: "%+.1f dB", eq.outputGainDB),
+                                accent: accent,
                                 size: 34
                             )
                         }

@@ -214,8 +214,7 @@ public struct MicrophoneHandles: View {
 
     @ViewBuilder
     private func arrayAxisHandles(axis: MicrophoneArrayAxis, projection: ViewportProjection) -> some View {
-        let moveColor = theme.surface.primaryAccent
-        let rotateColor = theme.surface.secondaryAccent
+        let allColor = theme.surface.primaryAccent
 
         // 1. Centroid vertical Z height handle at top of center axis
         if let topScreen = projection.point(axis.topPoint) {
@@ -224,10 +223,10 @@ public struct MicrophoneHandles: View {
                 Text("All")
             }
             .font(.system(size: 10, weight: .bold, design: theme.surface.labelFontDesign))
-            .foregroundStyle(moveColor)
+            .foregroundStyle(allColor)
             .padding(.horizontal, 7).padding(.vertical, 4)
             .background(theme.surface.recessedWell.opacity(0.92), in: Capsule())
-            .overlay(Capsule().strokeBorder(moveColor.opacity(0.85)))
+            .overlay(Capsule().strokeBorder(allColor.opacity(0.85)))
             .frame(minWidth: 40, minHeight: 36)
             .contentShape(Rectangle())
             .gesture(centroidVerticalDrag(projection: projection))
@@ -240,10 +239,10 @@ public struct MicrophoneHandles: View {
         if let baseScreen = projection.point(axis.basePoint) {
             Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
                 .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(moveColor)
+                .foregroundStyle(allColor)
                 .padding(7)
                 .background(theme.surface.recessedWell.opacity(0.94), in: Circle())
-                .overlay(Circle().strokeBorder(moveColor, lineWidth: 1.3))
+                .overlay(Circle().strokeBorder(allColor, lineWidth: 1.3))
                 .frame(width: 42, height: 42)
                 .contentShape(Circle())
                 .gesture(centroidHorizontalDrag(projection: projection))
@@ -256,10 +255,10 @@ public struct MicrophoneHandles: View {
         if let tipScreen = projection.point(axis.directionTip) {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(rotateColor)
+                .foregroundStyle(allColor)
                 .padding(7)
                 .background(theme.surface.recessedWell.opacity(0.94), in: Circle())
-                .overlay(Circle().strokeBorder(rotateColor, lineWidth: 1.3))
+                .overlay(Circle().strokeBorder(allColor, lineWidth: 1.3))
                 .frame(width: 42, height: 42)
                 .contentShape(Circle())
                 .gesture(directionVectorRotateDrag(projection: projection))

@@ -125,6 +125,7 @@ public final class EffectChain: @unchecked Sendable {
 public struct EffectHeaderBar: View {
     public let title: String
     @Binding public var isBypassed: Bool
+    public var accent: Color?
     public var accentRole: AccentRole
     public var onReset: (() -> Void)?
 
@@ -133,21 +134,25 @@ public struct EffectHeaderBar: View {
     public init(
         title: String,
         isBypassed: Binding<Bool>,
+        accent: Color? = nil,
         accentRole: AccentRole = .primary,
         onReset: (() -> Void)? = nil
     ) {
         self.title = title
         self._isBypassed = isBypassed
+        self.accent = accent
         self.accentRole = accentRole
         self.onReset = onReset
     }
 
     public var body: some View {
         let s = theme.surface
+        let activeColor = accent ?? s.color(for: accentRole)
         HStack(spacing: 8) {
             TabButton(
                 title: isBypassed ? "Bypassed" : "Active",
                 isSelected: !isBypassed,
+                accent: accent,
                 accentRole: accentRole
             ) {
                 isBypassed.toggle()
@@ -156,13 +161,13 @@ public struct EffectHeaderBar: View {
             Text(title.uppercased())
                 .font(.system(size: 10, weight: .bold, design: s.headerFontDesign))
                 .tracking(1.2)
-                .foregroundStyle(isBypassed ? s.secondaryText : s.primaryAccent)
+                .foregroundStyle(isBypassed ? s.secondaryText : activeColor)
                 .lineLimit(1)
 
             Spacer(minLength: 4)
 
             if let onReset {
-                PushButton("Reset", icon: "arrow.counterclockwise", accentRole: accentRole) {
+                PushButton("Reset", icon: "arrow.counterclockwise", accent: accent, accentRole: accentRole) {
                     onReset()
                 }
             }
