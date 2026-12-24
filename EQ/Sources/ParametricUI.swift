@@ -16,6 +16,10 @@ public struct ParametricEQView: View {
     public var plotMaxHeight: CGFloat
     public var isMasterBypassed: Bool
     public var accent: Color?
+    /// Other channels' responses drawn underneath this EQ's editable curve.
+    public var overlayCurves: [BodeOverlayCurve]
+    /// Replaces the effect name in the header (e.g. the channel being edited).
+    public var title: String?
     @State private var selectedBandIndex: Int = 0
 
     public init(
@@ -23,9 +27,13 @@ public struct ParametricEQView: View {
         plotMinHeight: CGFloat = 128,
         plotMaxHeight: CGFloat = 220,
         isMasterBypassed: Bool = false,
-        accent: Color? = nil
+        accent: Color? = nil,
+        overlayCurves: [BodeOverlayCurve] = [],
+        title: String? = nil
     ) {
         self.eq = eq
+        self.overlayCurves = overlayCurves
+        self.title = title
         self.plotMinHeight = plotMinHeight
         self.plotMaxHeight = plotMaxHeight
         self.isMasterBypassed = isMasterBypassed
@@ -47,7 +55,7 @@ public struct ParametricEQView: View {
         Panel {
             VStack(alignment: .leading, spacing: 10) {
                 EffectHeaderBar(
-                    title: eq.effectName,
+                    title: title ?? eq.effectName,
                     isBypassed: $eq.isBypassed,
                     accent: accent,
                     onReset: { eq.resetDefaults() }
@@ -102,7 +110,8 @@ public struct ParametricEQView: View {
                             if eq.bands.indices.contains(idx) {
                                 selectedBandIndex = idx
                             }
-                        }
+                        },
+                        overlayCurves: overlayCurves
                     )
                 }
                 .frame(minHeight: plotMinHeight, maxHeight: plotMaxHeight)

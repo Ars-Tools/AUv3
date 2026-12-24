@@ -92,6 +92,7 @@ let package = Package(
                 .product(name: "MUIE.Style", package: "muie"),
                 .product(name: "MUIE.Controls", package: "muie"),
                 .product(name: "MUIE.Panels", package: "muie"),
+                .product(name: "MUIE.Visualizers", package: "muie"),
             ],
             path: "Dynamics/Sources",
             cSettings: commonCSettings,

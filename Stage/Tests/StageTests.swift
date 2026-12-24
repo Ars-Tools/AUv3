@@ -4,6 +4,9 @@ import Visualizers
 import PSP
 import Testing
 import simd
+import SwiftUI
+import ImageIO
+import UniformTypeIdentifiers
 @testable import Stage
 
 @Suite struct StageTests {
@@ -254,5 +257,74 @@ import simd
         #expect(microphoneReadParameterCallback(raw, 2_202, &outComp) && abs(outComp - 4.2) < 1e-4)
         #expect(!microphoneReadParameterCallback(raw, 999, &outEQ))
         microphoneResetCallback(raw)
+    }
+}
+
+@MainActor @Suite struct MicrophoneChannelStackTests {
+    private func rack(linked: Bool) -> MicrophoneRack {
+        let rack = MicrophoneRack()
+        rack.prepare(sampleRate: 48_000, maxChannels: 4, maxFrames: 512)
+        rack.setLinked(linked, from: 0)
+        for (k, strip) in rack.strips.prefix(4).enumerated() {
+            strip.gainDB = Double(k) * -2
+            strip.eq.isBypassed = k == 3
+            if var band = strip.eq.bands.first {
+                band.gainDB = Double(k) * 3 - 4
+                band.isEnabled = true
+                strip.eq.bands[0] = band
+            }
+        }
+        return rack
+    }
+
+    private func view(_ rack: MicrophoneRack, count: Int, compressor: Bool) -> some View {
+        MicrophoneChannelView(
+            rack: rack, count: count, selected: 1, revision: 0, patterns: [0, 1, 0, 1],
+            tint: { i, _ in [Color.red, .green, .blue, .orange][i % 4] },
+            inspect: { _ in }, beginEdit: {}, setPattern: { _ in }, recordEdit: { _, _ in }, close: {},
+            showsCompressor: compressor
+        )
+        .frame(width: 1_000, height: 720)
+    }
+
+    @discardableResult
+    private func render(_ content: some View, to name: String?) -> Bool {
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = 1
+        guard let image = renderer.cgImage else { return false }
+        if let name {
+            let dir = URL(fileURLWithPath: "/tmp/forte_shots", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let dest = CGImageDestinationCreateWithURL(dir.appendingPathComponent(name) as CFURL,
+                                                           UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, image, nil)
+                CGImageDestinationFinalize(dest)
+            }
+        }
+        return image.width > 0
+    }
+
+    @Test func stackedLayoutBuildsForFourIndependentChannels() {
+        let rack = rack(linked: false)
+        #expect(MicrophoneChannelView(rack: rack, count: 4, selected: 0, revision: 0, patterns: [],
+                                      inspect: { _ in }, beginEdit: {}, setPattern: { _ in },
+                                      recordEdit: { _, _ in }, close: {}).isStacked)
+        #expect(render(view(rack, count: 4, compressor: false), to: "mic_stack_eq.png"))
+        #expect(render(view(rack, count: 4, compressor: true), to: "mic_stack_comp.png"))
+    }
+
+    @Test func singleStripForLinkedOrMonoRack() {
+        let linked = rack(linked: true)
+        #expect(!MicrophoneChannelView(rack: linked, count: 4, selected: 0, revision: 0, patterns: [],
+                                       inspect: { _ in }, beginEdit: {}, setPattern: { _ in },
+                                       recordEdit: { _, _ in }, close: {}).isStacked)
+        #expect(render(view(linked, count: 4, compressor: false), to: nil))
+        #expect(render(view(linked, count: 4, compressor: true), to: nil))
+        let mono = rack(linked: false)
+        #expect(!MicrophoneChannelView(rack: mono, count: 1, selected: 0, revision: 0, patterns: [],
+                                       inspect: { _ in }, beginEdit: {}, setPattern: { _ in },
+                                       recordEdit: { _, _ in }, close: {}).isStacked)
+        #expect(render(view(mono, count: 1, compressor: false), to: nil))
+        #expect(render(view(mono, count: 1, compressor: true), to: nil))
     }
 }

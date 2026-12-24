@@ -8,7 +8,7 @@ description: Modular effector architecture, MUTE.KSP and vDSP_biquadmD DSP rules
 - Keep targets granular (`<TargetName>/{Sources,Tests}`), with **no `AUv3` prefix on type names**:
   - `Effector` (`AUv3.Effector`) — `EffectProcessor`, `ParameterDescriptor`, `MultiChannelBiquadEngine`, `BiquadResponse`, `EffectChain`, `EffectHeaderBar`
   - `EQ` (`AUv3.EQ`) — `ParametricEQ`, `ParametricEQView`, `GraphicEQ`, `GraphicEQView`
-  - `Dynamics` (`AUv3.Dynamics`) — `Compressor`, `CompressorView`
+  - `Dynamics` (`AUv3.Dynamics`) — `Compressor`, `CompressorView` (gain reduction on a `MUIE.Visualizers` `TachometerView`, face set by the host via `.tachometerStyle(_:)`; `meter: .compact` keeps a `SignalMeter` row; `meter: .strip` is a header-less 64 pt gauge row for stacked multi-channel racks such as `Stage`'s `MicrophoneChannelView`)
   - `Modulation` (`AUv3.Modulation`) — `Chorus`, `ChorusView`, `Flanger`, `FlangerView`, `Phaser`, `PhaserView`
   - `Space` (`AUv3.Space`) — `StereoDelay`, `StereoDelayView`, `Reverb`, `ReverbView`
 
