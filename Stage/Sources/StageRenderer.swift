@@ -42,6 +42,7 @@ public struct StageRenderContext: Sendable {
 public struct MicrophoneArrayAxis: Equatable, Sendable {
     public let centroidXY: SIMD2<Double>
     public let meanZ: Double
+    public let maxZ: Double
     public let planeZ: Double
     /// Unit horizontal forward direction perpendicular to the `L -> R` baseline (`normalize(-(y_R - y_L), x_R - x_L)`).
     public let forwardXY: SIMD2<Double>
@@ -52,7 +53,7 @@ public struct MicrophoneArrayAxis: Equatable, Sendable {
     }
 
     public var topPoint: SIMD3<Double> {
-        SIMD3(centroidXY.x, centroidXY.y, max(planeZ + 0.16, meanZ))
+        SIMD3(centroidXY.x, centroidXY.y, max(planeZ + 0.24, maxZ + 0.14))
     }
 
     public var directionTip: SIMD3<Double> {
@@ -71,10 +72,15 @@ public struct MicrophoneArrayAxis: Equatable, Sendable {
         guard microphones.count >= 2 else { return nil }
         let invN = 1.0 / Double(microphones.count)
         var sum = SIMD3<Double>.zero
-        for m in microphones { sum += m }
+        var hiZ = microphones[0].z
+        for m in microphones {
+            sum += m
+            hiZ = max(hiZ, m.z)
+        }
         let mean = sum * invN
         self.centroidXY = SIMD2(mean.x, mean.y)
         self.meanZ = mean.z
+        self.maxZ = hiZ
         self.planeZ = plane
 
         let dx = microphones[1].x - microphones[0].x

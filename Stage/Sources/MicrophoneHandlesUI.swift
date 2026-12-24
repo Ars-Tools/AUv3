@@ -275,31 +275,34 @@ public struct MicrophoneHandles: View {
         let color = tint(index, microphones.count)
         if let point = projection.point(position) {
             if let foot = projection.point(SIMD3(position.x, position.y, plane)) {
-                let crowded = abs(point.y - foot.y) < 42 && abs(point.x - foot.x) < 70
-                let handle = selected && crowded ? CGPoint(x: foot.x, y: point.y + 44) : foot
+                let crowded = abs(point.y - foot.y) < 34 && abs(point.x - foot.x) < 56
+                let handle = crowded ? CGPoint(x: foot.x, y: point.y + 36) : foot
                 Path { path in
                     path.move(to: point)
                     path.addLine(to: foot)
                     if handle != foot { path.addLine(to: handle) }
                 }
-                .stroke(color.opacity(selected ? 0.85 : 0.38), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                .stroke(color.opacity(selected ? 0.85 : 0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 .allowsHitTesting(false)
 
-                if selected {
-                    Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-                        .foregroundStyle(color)
-                        .padding(6)
-                        .background(theme.surface.recessedWell.opacity(0.9), in: Circle())
-                        .overlay(Circle().strokeBorder(color))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                        .gesture(micDrag(index, projection: projection, plane: plane))
-                        .help("Drag to move on the XY plane")
-                        .accessibilityLabel("Microphone \(label) horizontal placement")
-                        .position(handle)
-                } else {
-                    Circle().fill(color).frame(width: 5, height: 5).position(foot).allowsHitTesting(false)
+                ZStack {
+                    Circle()
+                        .fill(theme.surface.recessedWell.opacity(0.92))
+                        .frame(width: 14, height: 14)
+                    Circle()
+                        .strokeBorder(color.opacity(selected ? 1.0 : 0.72), lineWidth: selected ? 1.6 : 1.2)
+                        .frame(width: 14, height: 14)
+                    Circle()
+                        .fill(color)
+                        .frame(width: 6, height: 6)
                 }
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+                .gesture(micDrag(index, projection: projection, plane: plane))
+                .onTapGesture { inspect(index) }
+                .help("Drag to move \(label) on the horizontal plane")
+                .accessibilityLabel("Microphone \(label) horizontal placement")
+                .position(handle)
             }
 
             HStack(spacing: 4) {
