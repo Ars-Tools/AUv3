@@ -46,12 +46,12 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         Double(Float(bitPattern: grBits.load(ordering: .acquiring)))
     }
 
-    /// Latest block RMS level before the compressor in dBFS (loudest channel), for UI metering.
+    /// Latest block RMS level before the compressor in dBFS (power average across channels), for UI metering.
     public var currentInputLevelDBFS: Double {
         Self.dbfs(Float(bitPattern: inputRMSBits.load(ordering: .acquiring)))
     }
 
-    /// Latest block RMS level after gain reduction, makeup and mix in dBFS (loudest channel).
+    /// Latest block RMS level after gain reduction, makeup and mix in dBFS (power average across channels).
     public var currentOutputLevelDBFS: Double {
         Self.dbfs(Float(bitPattern: outputRMSBits.load(ordering: .acquiring)))
     }
@@ -71,6 +71,10 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
 
     @ObservationIgnored private let sidechainEngine: MultiChannelBiquadEngine
     @ObservationIgnored private var scScratch: UnsafeMutablePointer<Float>
+    /// Per-channel sidechain copies (`maxChannels × scratchCapacity`) filtered by the SC HPF.
+    @ObservationIgnored private var scChannels: UnsafeMutablePointer<Float>
+    @ObservationIgnored private var scChannelPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    @ObservationIgnored private var scChannelCapacity: Int
     @ObservationIgnored private var gainScratch: UnsafeMutablePointer<Float>
     @ObservationIgnored private var scratchCapacity: Int
     @ObservationIgnored private var envDB: Float = 0.0
@@ -87,7 +91,12 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         self.scScratch.initialize(repeating: 0, count: initCap)
         self.gainScratch = .allocate(capacity: initCap)
         self.gainScratch.initialize(repeating: 1, count: initCap)
-        self.sidechainEngine = MultiChannelBiquadEngine(stages: 1, sampleRate: sampleRate, maxChannels: 1, maxFrames: initCap)
+        self.scChannelCapacity = 8
+        self.scChannels = .allocate(capacity: 8 * initCap)
+        self.scChannels.initialize(repeating: 0, count: 8 * initCap)
+        self.scChannelPtrs = .allocate(capacity: 8)
+        self.sidechainEngine = MultiChannelBiquadEngine(stages: 1, sampleRate: sampleRate, maxChannels: 8, maxFrames: initCap)
+        for c in 0..<8 { scChannelPtrs[c] = scChannels.advanced(by: c * initCap) }
         updateSidechainFilter()
         publishSnapshot()
     }
@@ -95,6 +104,8 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
     deinit {
         scScratch.deallocate()
         gainScratch.deallocate()
+        scChannels.deallocate()
+        scChannelPtrs.deallocate()
     }
 
     public func resetDefaults() {
@@ -186,8 +197,9 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         self.sampleRate = max(8_000.0, sampleRate)
         self.maxChannels = max(1, maxChannels)
         self.maxFrames = max(64, maxFrames)
-        sidechainEngine.prepare(stages: 1, sampleRate: self.sampleRate, maxChannels: 1, maxFrames: self.maxFrames)
-        if self.maxFrames > scratchCapacity {
+        sidechainEngine.prepare(stages: 1, sampleRate: self.sampleRate, maxChannels: self.maxChannels, maxFrames: self.maxFrames)
+        let framesGrew = self.maxFrames > scratchCapacity
+        if framesGrew {
             scScratch.deallocate()
             gainScratch.deallocate()
             scratchCapacity = self.maxFrames
@@ -195,6 +207,15 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
             scScratch.initialize(repeating: 0, count: scratchCapacity)
             gainScratch = .allocate(capacity: scratchCapacity)
             gainScratch.initialize(repeating: 1, count: scratchCapacity)
+        }
+        if framesGrew || self.maxChannels > scChannelCapacity {
+            scChannels.deallocate()
+            scChannelPtrs.deallocate()
+            scChannelCapacity = max(scChannelCapacity, self.maxChannels)
+            scChannels = .allocate(capacity: scChannelCapacity * scratchCapacity)
+            scChannels.initialize(repeating: 0, count: scChannelCapacity * scratchCapacity)
+            scChannelPtrs = .allocate(capacity: scChannelCapacity)
+            for c in 0..<scChannelCapacity { scChannelPtrs[c] = scChannels.advanced(by: c * scratchCapacity) }
         }
         updateSidechainFilter()
     }
@@ -204,16 +225,18 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         sidechainEngine.requestReset()
     }
 
-    /// Loudest per-channel block RMS (`vDSP_rmsqv`), allocation-free.
+    /// Block RMS of the channel power average `sqrt(Σ_c mean(x_c²) / N)` (`vDSP_measqv`), allocation-free.
+    /// Matches the linked detector, so antiphase channels never cancel on the meters.
     private static func blockRMS(_ channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, count: Int,
                                  frameCount: Int) -> Float {
-        var loudest: Float = 0
+        guard count > 0 else { return 0 }
+        var sum: Float = 0
         for ch in 0..<count {
-            var rms: Float = 0
-            vDSP_rmsqv(channels[ch], 1, &rms, vDSP_Length(frameCount))
-            if rms > loudest { loudest = rms }
+            var ms: Float = 0
+            vDSP_measqv(channels[ch], 1, &ms, vDSP_Length(frameCount))
+            sum += ms
         }
-        return loudest
+        return sqrtf(sum / Float(count))
     }
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
@@ -250,51 +273,40 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
             let len = vDSP_Length(chunk)
             var n32 = Int32(chunk)
 
-            // 1. Sum linked sidechain detector across 1..N channels via vDSP
-            if chCount == 1 {
-                memcpy(scBase, channels[0].advanced(by: offset), chunk * MemoryLayout<Float>.stride)
-            } else if chCount == 2 {
-                var half: Float = 0.5
-                vDSP_vasm(
-                    channels[0].advanced(by: offset), 1,
-                    channels[1].advanced(by: offset), 1,
-                    &half,
-                    scBase, 1,
-                    len
-                )
-            } else {
-                vDSP_vadd(
-                    channels[0].advanced(by: offset), 1,
-                    channels[1].advanced(by: offset), 1,
-                    scBase, 1,
-                    len
-                )
-                for ch in 2..<chCount {
-                    vDSP_vadd(scBase, 1, channels[ch].advanced(by: offset), 1, scBase, 1, len)
+            // 1. Linked detector = channel power average `Σ_c hpf(x_c)² / N` (`vDSP_vsq` / `vDSP_vma`),
+            //    so microphones in antiphase never cancel in the sidechain.
+            if s.hpfEnabled {
+                for ch in 0..<chCount {
+                    memcpy(scChannelPtrs[ch], channels[ch].advanced(by: offset), chunk * MemoryLayout<Float>.stride)
                 }
+                // 2. High-pass filter each sidechain channel via `MUTE.FSP` + `vDSP_biquadmD`
+                sidechainEngine.process(
+                    channels: UnsafeBufferPointer(start: scChannelPtrs, count: chCount),
+                    frameCount: chunk
+                )
+            }
+            for ch in 0..<chCount {
+                let x: UnsafePointer<Float> = s.hpfEnabled
+                    ? UnsafePointer(scChannelPtrs[ch])
+                    : UnsafePointer(channels[ch].advanced(by: offset))
+                if ch == 0 {
+                    vDSP_vsq(x, 1, scBase, 1, len)
+                } else {
+                    vDSP_vma(x, 1, x, 1, scBase, 1, scBase, 1, len)
+                }
+            }
+            if chCount > 1 {
                 var scale = invCh
                 vDSP_vsmul(scBase, 1, &scale, scBase, 1, len)
             }
 
-            // 2. High-pass filter sidechain detector via `MUTE.FSP` + `vDSP_biquadmD`
-            if s.hpfEnabled {
-                var scChannelPtr = scBase
-                withUnsafePointer(to: &scChannelPtr) { ptrToPtr in
-                    sidechainEngine.process(
-                        channels: UnsafeBufferPointer(start: ptrToPtr, count: 1),
-                        frameCount: chunk
-                    )
-                }
-            }
-
-            // 3. Vectorized level detector `over = 20 * log10(max(1e-6, |x|)) - thresholdDB` (`vDSP` + `vvlog10f`)
-            vDSP_vabs(scBase, 1, scBase, 1, len)
-            var floorEps: Float = 1.0e-6
+            // 3. Vectorized level detector `over = 10 * log10(max(1e-12, x²)) - thresholdDB` (`vDSP` + `vvlog10f`)
+            var floorEps: Float = 1.0e-12
             vDSP_vthr(scBase, 1, &floorEps, scBase, 1, len)
             vvlog10f(scBase, scBase, &n32)
-            var twenty: Float = 20.0
+            var ten: Float = 10.0
             var negThresh: Float = -s.thresholdDB
-            vDSP_vsmsa(scBase, 1, &twenty, &negThresh, scBase, 1, len)
+            vDSP_vsmsa(scBase, 1, &ten, &negThresh, scBase, 1, len)
 
             // 4. Branchless vectorized soft/hard-knee gain computer -> `scBase[0..<chunk] = targetGR`
             var zero: Float = 0.0

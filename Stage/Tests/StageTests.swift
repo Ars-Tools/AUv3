@@ -279,9 +279,9 @@ import UniformTypeIdentifiers
 
     private func view(_ rack: MicrophoneRack, count: Int, compressor: Bool) -> some View {
         MicrophoneChannelView(
-            rack: rack, count: count, selected: 1, revision: 0, patterns: [0, 1, 0, 1],
+            rack: rack, count: count, selected: 1, revision: 0,
             tint: { i, _ in [Color.red, .green, .blue, .orange][i % 4] },
-            inspect: { _ in }, beginEdit: {}, setPattern: { _ in }, recordEdit: { _, _ in }, close: {},
+            inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in }, close: {},
             showsCompressor: compressor
         )
         .frame(width: 1_000, height: 720)
@@ -306,8 +306,8 @@ import UniformTypeIdentifiers
 
     @Test func stackedLayoutBuildsForFourIndependentChannels() {
         let rack = rack(linked: false)
-        #expect(MicrophoneChannelView(rack: rack, count: 4, selected: 0, revision: 0, patterns: [],
-                                      inspect: { _ in }, beginEdit: {}, setPattern: { _ in },
+        #expect(MicrophoneChannelView(rack: rack, count: 4, selected: 0, revision: 0,
+                                      inspect: { _ in }, beginEdit: {},
                                       recordEdit: { _, _ in }, close: {}).isStacked)
         #expect(render(view(rack, count: 4, compressor: false), to: "mic_stack_eq.png"))
         #expect(render(view(rack, count: 4, compressor: true), to: "mic_stack_comp.png"))
@@ -315,14 +315,14 @@ import UniformTypeIdentifiers
 
     @Test func singleStripForLinkedOrMonoRack() {
         let linked = rack(linked: true)
-        #expect(!MicrophoneChannelView(rack: linked, count: 4, selected: 0, revision: 0, patterns: [],
-                                       inspect: { _ in }, beginEdit: {}, setPattern: { _ in },
+        #expect(!MicrophoneChannelView(rack: linked, count: 4, selected: 0, revision: 0,
+                                       inspect: { _ in }, beginEdit: {},
                                        recordEdit: { _, _ in }, close: {}).isStacked)
         #expect(render(view(linked, count: 4, compressor: false), to: nil))
         #expect(render(view(linked, count: 4, compressor: true), to: nil))
         let mono = rack(linked: false)
-        #expect(!MicrophoneChannelView(rack: mono, count: 1, selected: 0, revision: 0, patterns: [],
-                                       inspect: { _ in }, beginEdit: {}, setPattern: { _ in },
+        #expect(!MicrophoneChannelView(rack: mono, count: 1, selected: 0, revision: 0,
+                                       inspect: { _ in }, beginEdit: {},
                                        recordEdit: { _, _ in }, close: {}).isStacked)
         #expect(render(view(mono, count: 1, compressor: false), to: nil))
         #expect(render(view(mono, count: 1, compressor: true), to: nil))

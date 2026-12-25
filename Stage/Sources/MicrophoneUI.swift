@@ -12,31 +12,27 @@ public struct MicrophoneChannelView: View {
     @Environment(\.instrumentTheme) private var theme
     private let rack: MicrophoneRack
     private let count, selected, revision: Int
-    private let patterns: [Double]
     private let inspect: (Int) -> Void
     private let beginEdit, close: () -> Void
-    private let setPattern: (Double) -> Void
     private let recordEdit: ([SingleEffectState], Int) -> Void
     private let tint: ((Int, Int) -> Color)?
     private let titles: [String]?
 
-    public init(rack: MicrophoneRack, count: Int, selected: Int, revision: Int, patterns: [Double],
+    public init(rack: MicrophoneRack, count: Int, selected: Int, revision: Int,
                 titles: [String]? = nil,
                 tint: ((Int, Int) -> Color)? = nil,
                 inspect: @escaping (Int) -> Void, beginEdit: @escaping () -> Void,
-                setPattern: @escaping (Double) -> Void, recordEdit: @escaping ([SingleEffectState], Int) -> Void,
+                recordEdit: @escaping ([SingleEffectState], Int) -> Void,
                 close: @escaping () -> Void, showsCompressor: Bool = false) {
         self.rack = rack
         _compressorSelected = State(initialValue: showsCompressor)
         self.count = min(max(1, count), rack.strips.count)
         self.selected = selected
         self.revision = revision
-        self.patterns = patterns
         self.titles = titles
         self.tint = tint
         self.inspect = inspect
         self.beginEdit = beginEdit
-        self.setPattern = setPattern
         self.recordEdit = recordEdit
         self.close = close
     }
@@ -101,9 +97,17 @@ public struct MicrophoneChannelView: View {
         let accent = scopeColor(i)
         return VStack(spacing: 12) {
             HStack(spacing: 12) {
-                MenuLabel(count > 1 ? "All Mics" : mic(i), accent: accent).frame(width: 102)
+                // Link Processing already says every mic shares this strip; name the mic only when there is one.
+                if count == 1 {
+                    HStack(spacing: 6) {
+                        Circle().fill(accent).frame(width: 8, height: 8)
+                        Text(mic(i))
+                            .font(.system(size: 11, weight: .semibold, design: theme.surface.labelFontDesign))
+                            .lineLimit(1)
+                    }
+                    .frame(width: 102, alignment: .leading)
+                }
                 gainSlider(strip, accent: accent)
-                patternMenu(i, width: 160)
             }
             ViewThatFits(in: .vertical) {
                 singleControls(strip, accent: accent).fixedSize(horizontal: false, vertical: true)
@@ -167,7 +171,6 @@ public struct MicrophoneChannelView: View {
                 strip.eq.isBypassed.toggle()
             }
             .help("Bypass this channel's EQ")
-            patternMenu(index, width: 132)
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
         .background(rowBackground(isSelected: isSelected, accent: accent))
@@ -181,7 +184,6 @@ public struct MicrophoneChannelView: View {
             VStack(alignment: .leading, spacing: 6) {
                 channelButton(index, isSelected: isSelected)
                 gainSlider(strip, accent: accent)
-                patternMenu(index, width: 132)
             }
             .frame(width: 140)
             CompressorView(compressor: strip.compressor, accent: accent, meter: .strip)
@@ -225,19 +227,6 @@ public struct MicrophoneChannelView: View {
         Controls.Slider(title: "Gain", value: Bindable(strip).gainDB, range: -36...12,
                         valueText: String(format: "%+.1f dB", strip.gainDB),
                         accent: accent, onBeginEdit: { beginEdit() })
-    }
-
-    /// `setPattern` edits the inspected microphone, so a row selects its channel first.
-    private func patternMenu(_ index: Int, width: CGFloat) -> some View {
-        let cardioid = patterns.indices.contains(index) && patterns[index] > 0.5
-        return Menu {
-            Button("Omni") { select(index); setPattern(0) }
-            Button("Cardioid") { select(index); setPattern(1) }
-        } label: {
-            MenuLabel(cardioid ? "Room · Cardioid" : "Room · Omni", accent: tint?(index, count)).frame(width: width)
-        }
-        .buttonStyle(.plain)
-        .help("Pickup of room reflections at this mic, aimed at the source")
     }
 
     private func select(_ index: Int) {

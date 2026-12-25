@@ -68,7 +68,7 @@ struct EffectorTests {
         #expect(abs(gGainDB - 9.0) < 0.35)
     }
 
-    @Test("Compressor Gain Reduction & Sidechain HPF")
+    @Test("Compressor Gain Reduction & Sidechain HPF") @MainActor
     func compressorGainReduction() {
         let sr = 48_000.0
         let n = 4_096
@@ -107,6 +107,22 @@ struct EffectorTests {
         }
         #expect(comp.currentGainReductionDB == 0)
         #expect(abs(comp.currentOutputLevelDBFS - comp.currentInputLevelDBFS) < 1e-9)
+
+        // Linked mics in antiphase: a mono-sum detector would read silence; the power average does not.
+        let anti = Compressor(sampleRate: sr)
+        anti.prepare(sampleRate: sr, maxChannels: 4, maxFrames: 1024)
+        anti.thresholdDB = -24.0
+        anti.ratio = 4.0
+        anti.attackMs = 2.0
+        var a0 = (0..<n).map { Float(0.50 * sin(2.0 * .pi * 440.0 * Double($0) / sr)) }
+        var a1 = a0.map { -$0 }
+        a0.withUnsafeMutableBufferPointer { p0 in
+            a1.withUnsafeMutableBufferPointer { p1 in
+                anti.processStereo(left: p0.baseAddress!, right: p1.baseAddress!, frameCount: n)
+            }
+        }
+        #expect(anti.currentGainReductionDB > 10.0)
+        #expect(abs(a0[n - 1] + a1[n - 1]) < 1e-6)
 
         // Exact numerical agreement (< 2e-5) against scalar soft-knee + parallel-mix reference across chunk boundaries
         for knee in [6.0, 0.0] {
@@ -149,8 +165,9 @@ struct EffectorTests {
             var curGR: Float = 0.0
             var maxErr: Float = 0.0
             for i in 0..<frames {
-                let sc = 0.5 * (refInL[i] + refInR[i])
-                let over = 20.0 * log10f(max(1.0e-6, abs(sc))) - (-21.0)
+                // Linked detector: channel power average.
+                let power = 0.5 * (refInL[i] * refInL[i] + refInR[i] * refInR[i])
+                let over = 10.0 * log10f(max(1.0e-12, power)) - (-21.0)
                 let targetGR: Float
                 if kneeF > 0.01 && abs(over) < halfKnee {
                     let u = over + halfKnee

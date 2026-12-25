@@ -129,9 +129,12 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
     @ObservationIgnored private let outputGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
     @ObservationIgnored private var engine: EQFilterBank
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
-    @ObservationIgnored public let spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096)
+    /// Analyzer tap; with `spectrumChannels > 1` the plot shows the mean of per-channel power spectra.
+    @ObservationIgnored public let spectrumTap: AudioTap
 
-    public init(bands: [ParametricBand] = ParametricBand.defaultFiveBands(), sampleRate: Double = 48_000.0) {
+    public init(bands: [ParametricBand] = ParametricBand.defaultFiveBands(), sampleRate: Double = 48_000.0,
+                spectrumChannels: Int = 1) {
+        self.spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096, maxChannels: spectrumChannels)
         let initialBands = bands.isEmpty ? ParametricBand.defaultFiveBands() : bands
         self.bands = initialBands
         self.sampleRate = max(8_000.0, sampleRate)

@@ -107,8 +107,8 @@ public final class MicrophoneStrip: @unchecked Sendable {
     @ObservationIgnored private var remaining = 0
     @ObservationIgnored private var destination: Float = 1
 
-    fileprivate init(rate: Double) {
-        eq = ParametricEQ(sampleRate: rate)
+    fileprivate init(rate: Double, spectrumChannels: Int = 1) {
+        eq = ParametricEQ(sampleRate: rate, spectrumChannels: spectrumChannels)
         compressor = Compressor(sampleRate: rate)
         eq.isBypassed = true
         compressor.isBypassed = true
@@ -210,7 +210,8 @@ public final class MicrophoneRack: @unchecked Sendable {
 
     public init(sampleRate: Double = 48_000) {
         let cap = RoomTransfer.maxReceivers
-        strips = (0..<cap).map { _ in MicrophoneStrip(rate: sampleRate) }
+        // Strip 0 processes every mic when linked: its analyzer averages per-mic power spectra.
+        strips = (0..<cap).map { MicrophoneStrip(rate: sampleRate, spectrumChannels: $0 == 0 ? cap : 1) }
         inputFilter = StageInputFilterBank(sampleRate: sampleRate, maxChannels: cap)
     }
 
