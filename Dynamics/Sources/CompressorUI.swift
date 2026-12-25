@@ -12,12 +12,31 @@ import Visualizers
 
 /// Gain-reduction metering used by `CompressorView`.
 public enum CompressorMeterStyle: Sendable {
-    /// Metal needle gauge (`TachometerView`) beside the controls; the face follows `.tachometerStyle(_:)`.
+    /// Metal VU meter (`VUMeterView`) beside the controls with an `IN` / `GR` / `OUT` source switch;
+    /// the face follows `.vuMeterStyle(_:)`.
+    case vu
+    /// Metal round needle gauge (`TachometerView`) of gain reduction; the face follows `.tachometerStyle(_:)`.
     case tachometer
     /// Single-row bar meter for dense layouts.
     case compact
-    /// Header-less channel-strip row: small needle gauge, bypass and compact knobs, for stacked multi-channel racks.
+    /// Header-less channel-strip row: small VU meter with source switch, bypass and compact knobs,
+    /// for stacked multi-channel racks.
     case strip
+}
+
+/// Signal shown on the compressor's VU meter.
+public enum CompressorMeterSource: String, CaseIterable, Sendable {
+    case input = "IN"
+    case gainReduction = "GR"
+    case output = "OUT"
+
+    public var title: String {
+        switch self {
+        case .input: "INPUT"
+        case .gainReduction: "GAIN REDUCTION"
+        case .output: "OUTPUT"
+        }
+    }
 }
 
 public struct CompressorView: View {
@@ -25,11 +44,24 @@ public struct CompressorView: View {
     public var accent: Color?
     public var meter: CompressorMeterStyle
     @Environment(\.instrumentTheme) private var theme
+    @State private var meterSource: CompressorMeterSource = .gainReduction
 
     /// Full-scale gain reduction shown by the meters.
     public static let meterRangeDB: ClosedRange<Double> = 0...24
 
-    public init(compressor: Compressor, accent: Color? = nil, meter: CompressorMeterStyle = .tachometer) {
+    /// RMS level that reads 0 VU on the `IN` / `OUT` meter.
+    public static let vuReferenceDBFS: Double = -18
+
+    /// Level in VU for a meter source: `-GR` for gain reduction, RMS re `vuReferenceDBFS` otherwise.
+    public static func vuReading(_ source: CompressorMeterSource, of compressor: Compressor) -> Double {
+        switch source {
+        case .gainReduction: -compressor.currentGainReductionDB
+        case .input: compressor.currentInputLevelDBFS - vuReferenceDBFS
+        case .output: compressor.currentOutputLevelDBFS - vuReferenceDBFS
+        }
+    }
+
+    public init(compressor: Compressor, accent: Color? = nil, meter: CompressorMeterStyle = .vu) {
         self.compressor = compressor
         self.accent = accent
         self.meter = meter
@@ -49,16 +81,11 @@ public struct CompressorView: View {
         let s = theme.surface
         let source = compressor
         return HStack(alignment: .center, spacing: 12) {
-            VStack(spacing: 2) {
-                TachometerView(
-                    value: { source.currentGainReductionDB },
-                    range: Self.meterRangeDB, majorTicks: 3, minorTicks: 4, warningStart: 12,
-                    accent: accent
-                )
-                .frame(width: 64, height: 64)
-                readout
+            VStack(spacing: 3) {
+                vuMeter(source: source, width: 118)
+                sourceSwitch
             }
-            .frame(width: 66)
+            .frame(width: 118)
             TabButton(title: compressor.isBypassed ? "Off" : "On", isSelected: !compressor.isBypassed,
                       accent: accent, accentRole: .tertiary) {
                 compressor.isBypassed.toggle()
@@ -80,6 +107,17 @@ public struct CompressorView: View {
                     onReset: { compressor.resetDefaults() }
                 )
                 switch meter {
+                case .vu:
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 14) {
+                            vuPanel
+                            knobs
+                        }
+                        VStack(spacing: 10) {
+                            vuPanel
+                            knobs
+                        }
+                    }
                 case .compact, .strip:
                     compactMeter
                     knobs
@@ -97,6 +135,35 @@ public struct CompressorView: View {
                 }
             }
         }
+    }
+
+    private func vuMeter(source: Compressor, width: CGFloat) -> some View {
+        let selected = meterSource
+        return VUMeterView(vu: { Self.vuReading(selected, of: source) }, title: selected.title, accent: accent)
+            .frame(width: width)
+    }
+
+    private var sourceSwitch: some View {
+        HStack(spacing: 3) {
+            ForEach(CompressorMeterSource.allCases, id: \.self) { option in
+                TabButton(title: option.rawValue, isSelected: meterSource == option,
+                          accent: accent, accentRole: .tertiary) {
+                    meterSource = option
+                }
+            }
+        }
+        .help("Meter the input level, gain reduction, or output level (0 VU = \(Int(Self.vuReferenceDBFS)) dBFS RMS)")
+    }
+
+    private var vuPanel: some View {
+        VStack(spacing: 5) {
+            vuMeter(source: compressor, width: 184)
+            HStack(spacing: 8) {
+                sourceSwitch
+                readout.frame(width: 56, alignment: .trailing)
+            }
+        }
+        .frame(width: 184)
     }
 
     private var gauge: some View {

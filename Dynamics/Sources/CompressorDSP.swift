@@ -46,8 +46,24 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         Double(Float(bitPattern: grBits.load(ordering: .acquiring)))
     }
 
+    /// Latest block RMS level before the compressor in dBFS (loudest channel), for UI metering.
+    public var currentInputLevelDBFS: Double {
+        Self.dbfs(Float(bitPattern: inputRMSBits.load(ordering: .acquiring)))
+    }
+
+    /// Latest block RMS level after gain reduction, makeup and mix in dBFS (loudest channel).
+    public var currentOutputLevelDBFS: Double {
+        Self.dbfs(Float(bitPattern: outputRMSBits.load(ordering: .acquiring)))
+    }
+
+    private static func dbfs(_ rms: Float) -> Double {
+        rms > 1.0e-9 ? 20 * log10(Double(rms)) : -.infinity
+    }
+
     @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
     @ObservationIgnored private let grBits = Atomic<UInt32>(Float(0.0).bitPattern)
+    @ObservationIgnored private let inputRMSBits = Atomic<UInt32>(Float(0.0).bitPattern)
+    @ObservationIgnored private let outputRMSBits = Atomic<UInt32>(Float(0.0).bitPattern)
     @ObservationIgnored private var snapSlot0 = CompressorSnapshot()
     @ObservationIgnored private var snapSlot1 = CompressorSnapshot()
     @ObservationIgnored private let activeSlot = Atomic<Int>(0)
@@ -188,8 +204,27 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         sidechainEngine.requestReset()
     }
 
+    /// Loudest per-channel block RMS (`vDSP_rmsqv`), allocation-free.
+    private static func blockRMS(_ channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, count: Int,
+                                 frameCount: Int) -> Float {
+        var loudest: Float = 0
+        for ch in 0..<count {
+            var rms: Float = 0
+            vDSP_rmsqv(channels[ch], 1, &rms, vDSP_Length(frameCount))
+            if rms > loudest { loudest = rms }
+        }
+        return loudest
+    }
+
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0, !channels.isEmpty else { return }
+        guard frameCount > 0, !channels.isEmpty else { return }
+        let inputRMS = Self.blockRMS(channels, count: min(channels.count, maxChannels), frameCount: frameCount)
+        inputRMSBits.store(inputRMS.bitPattern, ordering: .releasing)
+        guard !bypassAtomic.load(ordering: .acquiring) else {
+            outputRMSBits.store(inputRMS.bitPattern, ordering: .releasing)
+            grBits.store(Float(0).bitPattern, ordering: .releasing)
+            return
+        }
         if resetAtomic.exchange(false, ordering: .acquiringAndReleasing) {
             envDB = 0.0
         }
@@ -312,5 +347,7 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
 
         envDB = -curGR
         grBits.store(maxBlockGR.bitPattern, ordering: .releasing)
+        let outputRMS = Self.blockRMS(channels, count: chCount, frameCount: frameCount)
+        outputRMSBits.store(outputRMS.bitPattern, ordering: .releasing)
     }
 }

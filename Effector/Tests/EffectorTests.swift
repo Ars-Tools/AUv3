@@ -90,6 +90,23 @@ struct EffectorTests {
         let tailPeak = l.suffix(1024).reduce(Float(0)) { max($0, abs($1)) }
         #expect(tailPeak < 0.26)
         #expect(comp.currentGainReductionDB > 10.0)
+        // VU metering: block RMS of a 0.5 sine is -9.03 dBFS in; compression lowers the output.
+        #expect(abs(comp.currentInputLevelDBFS - 20 * log10(0.5 / 2.0.squareRoot())) < 0.05)
+        #expect(comp.currentOutputLevelDBFS < comp.currentInputLevelDBFS - 6)
+        #expect(CompressorView.vuReading(.gainReduction, of: comp) == -comp.currentGainReductionDB)
+        #expect(abs(CompressorView.vuReading(.input, of: comp) - (comp.currentInputLevelDBFS + 18)) < 1e-12)
+        comp.isBypassed = true
+        var bypassed = (0..<512).map { Float(0.25 * sin(2.0 * .pi * 440.0 * Double($0) / sr)) }
+        var bypassedR = bypassed
+        bypassed.withUnsafeMutableBufferPointer { lBuf in
+            bypassedR.withUnsafeMutableBufferPointer { rBuf in
+                // Racks call `process(channels:)` directly so a bypassed compressor still meters.
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeBufferPointer { comp.process(channels: $0, frameCount: 512) }
+            }
+        }
+        #expect(comp.currentGainReductionDB == 0)
+        #expect(abs(comp.currentOutputLevelDBFS - comp.currentInputLevelDBFS) < 1e-9)
 
         // Exact numerical agreement (< 2e-5) against scalar soft-knee + parallel-mix reference across chunk boundaries
         for knee in [6.0, 0.0] {
