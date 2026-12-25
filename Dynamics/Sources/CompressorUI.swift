@@ -67,7 +67,13 @@ public struct CompressorView: View {
         self.meter = meter
     }
 
-    private var knobSize: CGFloat { meter == .strip ? 28 : 34 }
+    private var knobSize: CGFloat {
+        switch meter {
+        case .strip: 28
+        case .vu: 42
+        case .tachometer, .compact: 36
+        }
+    }
 
     public var body: some View {
         if meter == .strip {
@@ -91,7 +97,8 @@ public struct CompressorView: View {
                 compressor.isBypassed.toggle()
             }
             .help("Bypass this channel's compressor")
-            knobs
+            rackDivider(height: 46)
+            stripKnobs
         }
         .foregroundStyle(s.primaryText)
     }
@@ -109,27 +116,35 @@ public struct CompressorView: View {
                 switch meter {
                 case .vu:
                     ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .center, spacing: 14) {
+                        WeightedRackRow(spacing: 16) {
                             vuPanel
-                            knobs
+                            rackDivider(height: 88)
+                            sectionedKnobs(dividerHeight: 76)
                         }
-                        VStack(spacing: 10) {
+                        VStack(spacing: 12) {
                             vuPanel
-                            knobs
+                            WeightedRackRow(spacing: 14) {
+                                sectionedKnobs(dividerHeight: 72)
+                            }
                         }
                     }
                 case .compact, .strip:
                     compactMeter
-                    knobs
+                    WeightedRackRow(spacing: 14) {
+                        sectionedKnobs(dividerHeight: 68)
+                    }
                 case .tachometer:
                     ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .center, spacing: 14) {
+                        WeightedRackRow(spacing: 16) {
                             gauge
-                            knobs
+                            rackDivider(height: 88)
+                            sectionedKnobs(dividerHeight: 76)
                         }
-                        VStack(spacing: 10) {
+                        VStack(spacing: 12) {
                             gauge
-                            knobs
+                            WeightedRackRow(spacing: 14) {
+                                sectionedKnobs(dividerHeight: 72)
+                            }
                         }
                     }
                 }
@@ -157,13 +172,14 @@ public struct CompressorView: View {
 
     private var vuPanel: some View {
         VStack(spacing: 5) {
-            vuMeter(source: compressor, width: 184)
+            vuMeter(source: compressor, width: 192)
             HStack(spacing: 8) {
                 sourceSwitch
+                Spacer(minLength: 4)
                 readout.frame(width: 56, alignment: .trailing)
             }
         }
-        .frame(width: 184)
+        .frame(width: 192)
     }
 
     private var gauge: some View {
@@ -213,87 +229,253 @@ public struct CompressorView: View {
         }
     }
 
-    private var knobs: some View {
-        HStack(spacing: 12) {
-            Knob(
-                label: "Thresh",
-                value: $compressor.thresholdDB,
-                range: -60.0...0.0,
-                defaultValue: -18.0,
-                valueString: String(format: "%.1f dB", compressor.thresholdDB),
-                accent: accent,
-                accentRole: .tertiary,
-                size: knobSize
-            )
-            Knob(
-                label: "Ratio",
-                value: $compressor.ratio,
-                mapping: .logarithmic(1.0...20.0),
-                defaultValue: 3.0,
-                valueString: String(format: "%.1f:1", compressor.ratio),
-                accent: accent,
-                accentRole: .tertiary,
-                size: knobSize
-            )
-            Knob(
-                label: "Knee",
-                value: $compressor.kneeDB,
-                range: 0.0...24.0,
-                defaultValue: 6.0,
-                valueString: String(format: "%.1f dB", compressor.kneeDB),
-                accent: accent,
-                accentRole: .tertiary,
-                size: knobSize
-            )
-            Knob(
-                label: "Attack",
-                value: $compressor.attackMs,
-                mapping: .logarithmic(0.2...200.0),
-                defaultValue: 12.0,
-                valueString: String(format: "%.1f ms", compressor.attackMs),
-                accent: accent,
-                accentRole: .secondary,
-                size: knobSize
-            )
-            Knob(
-                label: "Release",
-                value: $compressor.releaseMs,
-                mapping: .logarithmic(15.0...1_500.0),
-                defaultValue: 140.0,
-                valueString: String(format: "%.0f ms", compressor.releaseMs),
-                accent: accent,
-                accentRole: .secondary,
-                size: knobSize
-            )
-            Knob(
-                label: "SC HPF",
-                value: $compressor.sidechainHPFHz,
-                mapping: .logarithmic(20.0...600.0),
-                defaultValue: 90.0,
-                valueString: String(format: "%.0f Hz", compressor.sidechainHPFHz),
-                accent: accent,
-                accentRole: .secondary,
-                size: knobSize
-            )
-            Knob(
-                label: "Makeup",
-                value: $compressor.makeupDB,
-                range: -12.0...24.0,
-                defaultValue: 2.0,
-                valueString: String(format: "%+.1f dB", compressor.makeupDB),
-                accent: accent,
-                size: knobSize
-            )
-            Knob(
-                label: "Mix",
-                value: $compressor.mixPercent,
-                range: 0.0...100.0,
-                defaultValue: 100.0,
-                valueString: String(format: "%.0f %%", compressor.mixPercent),
-                accent: accent,
-                size: knobSize
-            )
+    private func rackDivider(height: CGFloat) -> some View {
+        Rectangle()
+            .fill(theme.surface.borderHairline)
+            .frame(width: 1, height: height)
+    }
+
+    @ViewBuilder
+    private func sectionedKnobs(dividerHeight: CGFloat) -> some View {
+        knobSection("DYNAMICS", weight: 3) {
+            threshKnob
+            ratioKnob
+            kneeKnob
         }
+        rackDivider(height: dividerHeight)
+        knobSection("TIMING · SC", weight: 3) {
+            attackKnob
+            releaseKnob
+            scHPFKnob
+        }
+        rackDivider(height: dividerHeight)
+        knobSection("OUTPUT", weight: 2) {
+            makeupKnob
+            mixKnob
+        }
+    }
+
+    private var stripKnobs: some View {
+        WeightedRackRow(spacing: 10) {
+            HStack(spacing: 6) {
+                threshKnob
+                ratioKnob
+                kneeKnob
+            }
+            .layoutValue(key: RackColumnWeightKey.self, value: 3)
+            rackDivider(height: 44)
+            HStack(spacing: 6) {
+                attackKnob
+                releaseKnob
+                scHPFKnob
+            }
+            .layoutValue(key: RackColumnWeightKey.self, value: 3)
+            rackDivider(height: 44)
+            HStack(spacing: 6) {
+                makeupKnob
+                mixKnob
+            }
+            .layoutValue(key: RackColumnWeightKey.self, value: 2)
+        }
+    }
+
+    private func knobSection<Content: View>(
+        _ title: String,
+        weight: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let s = theme.surface
+        return VStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 8.5, weight: .bold, design: s.labelFontDesign))
+                .tracking(0.8)
+                .foregroundStyle(s.secondaryText)
+                .lineLimit(1)
+            HStack(spacing: 8) {
+                content()
+            }
+        }
+        .layoutValue(key: RackColumnWeightKey.self, value: weight)
+    }
+
+    private var threshKnob: some View {
+        Knob(
+            label: "Thresh",
+            value: $compressor.thresholdDB,
+            range: -60.0...0.0,
+            defaultValue: -18.0,
+            valueString: String(format: "%.1f dB", compressor.thresholdDB),
+            accent: accent,
+            accentRole: .tertiary,
+            size: knobSize
+        )
         .frame(maxWidth: .infinity)
+    }
+
+    private var ratioKnob: some View {
+        Knob(
+            label: "Ratio",
+            value: $compressor.ratio,
+            mapping: .logarithmic(1.0...20.0),
+            defaultValue: 3.0,
+            valueString: String(format: "%.1f:1", compressor.ratio),
+            accent: accent,
+            accentRole: .tertiary,
+            size: knobSize
+        )
+        .frame(maxWidth: .infinity)
+    }
+
+    private var kneeKnob: some View {
+        Knob(
+            label: "Knee",
+            value: $compressor.kneeDB,
+            range: 0.0...24.0,
+            defaultValue: 6.0,
+            valueString: String(format: "%.1f dB", compressor.kneeDB),
+            accent: accent,
+            accentRole: .tertiary,
+            size: knobSize
+        )
+        .frame(maxWidth: .infinity)
+    }
+
+    private var attackKnob: some View {
+        Knob(
+            label: "Attack",
+            value: $compressor.attackMs,
+            mapping: .logarithmic(0.2...200.0),
+            defaultValue: 12.0,
+            valueString: String(format: "%.1f ms", compressor.attackMs),
+            accent: accent,
+            accentRole: .secondary,
+            size: knobSize
+        )
+        .frame(maxWidth: .infinity)
+    }
+
+    private var releaseKnob: some View {
+        Knob(
+            label: "Release",
+            value: $compressor.releaseMs,
+            mapping: .logarithmic(15.0...1_500.0),
+            defaultValue: 140.0,
+            valueString: String(format: "%.0f ms", compressor.releaseMs),
+            accent: accent,
+            accentRole: .secondary,
+            size: knobSize
+        )
+        .frame(maxWidth: .infinity)
+    }
+
+    private var scHPFKnob: some View {
+        Knob(
+            label: "SC HPF",
+            value: $compressor.sidechainHPFHz,
+            mapping: .logarithmic(20.0...600.0),
+            defaultValue: 90.0,
+            valueString: String(format: "%.0f Hz", compressor.sidechainHPFHz),
+            accent: accent,
+            accentRole: .secondary,
+            size: knobSize
+        )
+        .frame(maxWidth: .infinity)
+    }
+
+    private var makeupKnob: some View {
+        Knob(
+            label: "Makeup",
+            value: $compressor.makeupDB,
+            range: -12.0...24.0,
+            defaultValue: 2.0,
+            valueString: String(format: "%+.1f dB", compressor.makeupDB),
+            accent: accent,
+            size: knobSize
+        )
+        .frame(maxWidth: .infinity)
+    }
+
+    private var mixKnob: some View {
+        Knob(
+            label: "Mix",
+            value: $compressor.mixPercent,
+            range: 0.0...100.0,
+            defaultValue: 100.0,
+            valueString: String(format: "%.0f %%", compressor.mixPercent),
+            accent: accent,
+            size: knobSize
+        )
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct RackColumnWeightKey: LayoutValueKey {
+    static let defaultValue: CGFloat = 0
+}
+
+/// Distributes horizontal rack width across weighted sections (e.g. `3 : 3 : 2` for 8 knobs)
+/// while keeping fixed-width children (meters and hairline dividers) at their exact intrinsic width.
+private struct WeightedRackRow: Layout {
+    var spacing: CGFloat = 16
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let totalSpacing = spacing * CGFloat(max(0, subviews.count - 1))
+        var minWidth: CGFloat = totalSpacing
+        var idealWidth: CGFloat = totalSpacing
+        var maxHeight: CGFloat = 0
+
+        for subview in subviews {
+            let minSize = subview.sizeThatFits(.init(width: 0, height: proposal.height))
+            let idealSize = subview.sizeThatFits(.init(width: nil, height: proposal.height))
+            minWidth += minSize.width
+            idealWidth += idealSize.width
+            maxHeight = max(maxHeight, idealSize.height)
+        }
+
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = max(minWidth, proposed)
+        } else {
+            width = idealWidth
+        }
+        return CGSize(width: width, height: maxHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let totalSpacing = spacing * CGFloat(max(0, subviews.count - 1))
+        var fixedWidth: CGFloat = totalSpacing
+        var totalWeight: CGFloat = 0
+        var minWidths = [CGFloat](repeating: 0, count: subviews.count)
+
+        for (index, subview) in subviews.enumerated() {
+            let weight = subview[RackColumnWeightKey.self]
+            if weight > 0 {
+                totalWeight += weight
+                minWidths[index] = subview.sizeThatFits(.init(width: 0, height: bounds.height)).width
+            } else {
+                let w = subview.sizeThatFits(.init(width: nil, height: bounds.height)).width
+                minWidths[index] = w
+                fixedWidth += w
+            }
+        }
+
+        let flexBudget = max(0, bounds.width - fixedWidth)
+        var x = bounds.minX
+        for (index, subview) in subviews.enumerated() {
+            let weight = subview[RackColumnWeightKey.self]
+            let w: CGFloat
+            if weight > 0 && totalWeight > 0 {
+                w = max(minWidths[index], flexBudget * (weight / totalWeight))
+            } else {
+                w = minWidths[index]
+            }
+            let childProposal = ProposedViewSize(width: w, height: bounds.height)
+            let h = subview.sizeThatFits(childProposal).height
+            let y = bounds.midY - h * 0.5
+            subview.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: childProposal)
+            x += w + spacing
+        }
     }
 }
