@@ -46,7 +46,7 @@ let package = Package(
             ],
             path: "Stage/Sources",
             resources: [
-                .copy("Stage.metal"),
+                .process("Stage.metal"),
             ],
             cSettings: commonCSettings,
             swiftSettings: commonSwiftSettings
