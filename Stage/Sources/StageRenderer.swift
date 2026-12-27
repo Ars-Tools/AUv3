@@ -1,7 +1,9 @@
 import CoreGraphics
+import Foundation
 import Metal
 import PSP
 import QuartzCore
+import Synchronization
 import Viewport
 import simd
 
@@ -340,61 +342,94 @@ public final class StageRenderer {
         }
     }
 
+    private struct PackageLibraryKey: Hashable {
+        let bundleID: String
+        let deviceID: UInt64
+    }
+
+    private static let packageLibraries = Mutex<[PackageLibraryKey: any MTLLibrary]>([:])
+
+    static func loadPackageLibrary(
+        context: Metal4Context,
+        bundle: Bundle = .module,
+        compiler: any MTL4Compiler
+    ) -> (any MTLLibrary)? {
+        let key = PackageLibraryKey(
+            bundleID: bundle.bundleIdentifier ?? bundle.bundlePath,
+            deviceID: context.device.registryID
+        )
+        if let cached = packageLibraries.withLock({ $0[key] }) {
+            return cached
+        }
+        let resolved: (any MTLLibrary)? = {
+            if let prebuilt = try? context.device.makeDefaultLibrary(bundle: bundle) {
+                return prebuilt
+            }
+            guard let url = bundle.url(forResource: "Stage", withExtension: "metal"),
+                  let source = try? String(contentsOf: url, encoding: .utf8) else {
+                return nil
+            }
+            return context.makeLibrary(source: source, name: "AUv3.Stage", compiler: compiler)
+        }()
+        guard let library = resolved else { return nil }
+        return packageLibraries.withLock { table in
+            if let existing = table[key] { return existing }
+            table[key] = library
+            return library
+        }
+    }
+
+    static func withScopedCompiler<R>(
+        context: Metal4Context,
+        provided: (any MTL4Compiler)? = nil,
+        _ body: (any MTL4Compiler) -> R?
+    ) -> R? {
+        if let provided {
+            return body(provided)
+        }
+        return autoreleasepool {
+            guard let transient = context.makeCompiler() else { return nil }
+            return body(transient)
+        }
+    }
+
     public init?(
         context: Metal4Context,
         sampleCount: Int,
-        color: MTLPixelFormat = .bgra8Unorm
+        color: MTLPixelFormat = .bgra8Unorm,
+        compiler: (any MTL4Compiler)? = nil
     ) {
-        let source = """
-        #include <metal_stdlib>
-        using namespace metal;
-        vertex float4 stageVertex(uint id [[vertex_id]], device const float3 *v [[buffer(0)]],
-                                  constant float4x4 &matrix [[buffer(1)]]) {
-            return matrix * float4(v[id], 1);
-        }
-        fragment float4 stageColor(constant float4 &tint [[buffer(0)]]) { return tint; }
-
-        struct GizmoVertexIn {
-            float3 position;
-            float4 color;
-        };
-        struct GizmoVertexOut {
-            float4 position [[position]];
-            float4 color;
-        };
-        vertex GizmoVertexOut stageGizmoVertex(uint id [[vertex_id]],
-                                               device const GizmoVertexIn *v [[buffer(0)]],
-                                               constant float4x4 &matrix [[buffer(1)]]) {
-            GizmoVertexOut out;
-            out.position = matrix * float4(v[id].position, 1.0f);
-            out.color = v[id].color;
-            return out;
-        }
-        fragment float4 stageGizmoFragment(GizmoVertexOut in [[stage_in]]) {
-            return in.color;
-        }
-        """
         let state = MTLDepthStencilDescriptor()
         state.depthCompareFunction = .lessEqual
         state.isDepthWriteEnabled = false
 
-        guard let library = context.makeLibrary(source: source, name: "AUv3.Stage"),
-              let pipeline = context.makeRenderPipeline(
-                  library: library,
-                  vertex: "stageVertex",
-                  fragment: "stageColor",
-                  pixelFormat: color,
-                  sampleCount: sampleCount,
-                  alphaBlend: true
-              ),
-              let gizmoPipeline = context.makeRenderPipeline(
-                  library: library,
-                  vertex: "stageGizmoVertex",
-                  fragment: "stageGizmoFragment",
-                  pixelFormat: color,
-                  sampleCount: sampleCount,
-                  alphaBlend: true
-              ),
+        guard let built = Self.withScopedCompiler(context: context, provided: compiler, { comp -> (
+            line: any MTLRenderPipelineState,
+            gizmo: any MTLRenderPipelineState
+        )? in
+            guard let library = Self.loadPackageLibrary(context: context, bundle: .module, compiler: comp),
+                  let linePSO = context.makeRenderPipeline(
+                      library: library,
+                      vertex: "stageVertex",
+                      fragment: "stageColor",
+                      pixelFormat: color,
+                      sampleCount: sampleCount,
+                      alphaBlend: true,
+                      compiler: comp
+                  ),
+                  let gizmoPSO = context.makeRenderPipeline(
+                      library: library,
+                      vertex: "stageGizmoVertex",
+                      fragment: "stageGizmoFragment",
+                      pixelFormat: color,
+                      sampleCount: sampleCount,
+                      alphaBlend: true,
+                      compiler: comp
+                  ) else {
+                return nil
+            }
+            return (linePSO, gizmoPSO)
+        }),
               let depth = context.device.makeDepthStencilState(descriptor: state),
               let uBuf = context.device.makeBuffer(
                   length: Self.uniformSlotStride * context.slotCount,
@@ -407,8 +442,8 @@ public final class StageRenderer {
 
         context.addResident(uBuf)
         self.metal4 = context
-        self.pipeline = pipeline
-        self.gizmoPipeline = gizmoPipeline
+        self.pipeline = built.line
+        self.gizmoPipeline = built.gizmo
         self.depth = depth
         self.uniformBuffer = uBuf
         self.vertexTable = vTable

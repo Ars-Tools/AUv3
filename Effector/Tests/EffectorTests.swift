@@ -101,7 +101,7 @@ struct EffectorTests {
         bypassed.withUnsafeMutableBufferPointer { lBuf in
             bypassedR.withUnsafeMutableBufferPointer { rBuf in
                 // Racks call `process(channels:)` directly so a bypassed compressor still meters.
-                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                let ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
                 ptrs.withUnsafeBufferPointer { comp.process(channels: $0, frameCount: 512) }
             }
         }

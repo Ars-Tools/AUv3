@@ -50,10 +50,10 @@ public struct CompressorView: View {
     public static let meterRangeDB: ClosedRange<Double> = 0...24
 
     /// RMS level that reads 0 VU on the `IN` / `OUT` meter.
-    public static let vuReferenceDBFS: Double = -18
+    nonisolated public static let vuReferenceDBFS: Double = -18
 
     /// Level in VU for a meter source: `-GR` for gain reduction, RMS re `vuReferenceDBFS` otherwise.
-    public static func vuReading(_ source: CompressorMeterSource, of compressor: Compressor) -> Double {
+    nonisolated public static func vuReading(_ source: CompressorMeterSource, of compressor: Compressor) -> Double {
         switch source {
         case .gainReduction: -compressor.currentGainReductionDB
         case .input: compressor.currentInputLevelDBFS - vuReferenceDBFS

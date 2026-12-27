@@ -1,5 +1,7 @@
 import EQ
 import Foundation
+import Metal
+import Viewport
 import Visualizers
 import PSP
 import Testing
@@ -257,6 +259,52 @@ import UniformTypeIdentifiers
         #expect(microphoneReadParameterCallback(raw, 2_202, &outComp) && abs(outComp - 4.2) < 1e-4)
         #expect(!microphoneReadParameterCallback(raw, 999, &outEQ))
         microphoneResetCallback(raw)
+    }
+
+    @Test func stageRendererLoadsPackageBundleLibraryAndReleasesTransientCompiler() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let context = Metal4Context(device: device, slotCount: 2, label: "AUv3.Stage.Test") else {
+            return
+        }
+        weak var weakCompiler: AnyObject?
+        let renderer: StageRenderer? = autoreleasepool {
+            StageRenderer.withScopedCompiler(context: context) { compiler in
+                weakCompiler = compiler
+                return StageRenderer(context: context, sampleCount: 1, compiler: compiler)
+            }
+        }
+        let stage = try #require(renderer)
+        #expect(weakCompiler == nil, "Transient MTL4Compiler must not be retained after StageRenderer initialization")
+
+        struct DummyInstrument: InstrumentRenderer {
+            func encodeInstrument(into encoder: any MTL4RenderCommandEncoder, snapshot: Void, slot: Int, context: StageRenderContext) {}
+        }
+
+        var room = RoomDesign()
+        room.enabled = true
+        stage.recording = RecordingGeometry(
+            layout: StageLayout(center: .zero),
+            room: room,
+            microphones: [SIMD3(0.48, -0.32, 1.18), SIMD3(1.04, -0.32, 1.18)],
+            tint: SIMD4<Float>(0.9, 0.78, 0.42, 1.0)
+        )
+
+        let tex = try #require(context.renderOffscreen(width: 64, height: 64) { slot, cmdBuf, target in
+            let pass = MTL4RenderPassDescriptor()
+            pass.colorAttachments[0].texture = target
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            let proj = ViewportProjection(size: CGSize(width: 64, height: 64), matrix: matrix_identity_float4x4)
+            return stage.encode(
+                into: cmdBuf,
+                pass: pass,
+                slot: slot,
+                context: StageRenderContext(projection: proj, eye: SIMD3<Float>(0, -2, 1.2)),
+                instrument: DummyInstrument(),
+                snapshot: ()
+            )
+        })
+        #expect(tex.width == 64 && tex.height == 64)
     }
 }
 
