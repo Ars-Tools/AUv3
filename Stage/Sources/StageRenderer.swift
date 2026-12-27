@@ -351,8 +351,7 @@ public final class StageRenderer {
 
     static func loadPackageLibrary(
         context: Metal4Context,
-        bundle: Bundle = .module,
-        compiler: any MTL4Compiler
+        bundle: Bundle = .module
     ) -> (any MTLLibrary)? {
         let key = PackageLibraryKey(
             bundleID: bundle.bundleIdentifier ?? bundle.bundlePath,
@@ -361,17 +360,9 @@ public final class StageRenderer {
         if let cached = packageLibraries.withLock({ $0[key] }) {
             return cached
         }
-        let resolved: (any MTLLibrary)? = {
-            if let prebuilt = try? context.device.makeDefaultLibrary(bundle: bundle) {
-                return prebuilt
-            }
-            guard let url = bundle.url(forResource: "Stage", withExtension: "metal"),
-                  let source = try? String(contentsOf: url, encoding: .utf8) else {
-                return nil
-            }
-            return context.makeLibrary(source: source, name: "AUv3.Stage", compiler: compiler)
-        }()
-        guard let library = resolved else { return nil }
+        guard let library = try? context.device.makeDefaultLibrary(bundle: bundle) else {
+            return nil
+        }
         return packageLibraries.withLock { table in
             if let existing = table[key] { return existing }
             table[key] = library
@@ -407,7 +398,7 @@ public final class StageRenderer {
             line: any MTLRenderPipelineState,
             gizmo: any MTLRenderPipelineState
         )? in
-            guard let library = Self.loadPackageLibrary(context: context, bundle: .module, compiler: comp),
+            guard let library = Self.loadPackageLibrary(context: context, bundle: .module),
                   let linePSO = context.makeRenderPipeline(
                       library: library,
                       vertex: "stageVertex",

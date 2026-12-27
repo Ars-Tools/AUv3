@@ -45,9 +45,6 @@ let package = Package(
                 .product(name: "MUIE.Visualizers", package: "muie"),
             ],
             path: "Stage/Sources",
-            resources: [
-                .process("Stage.metal"),
-            ],
             cSettings: commonCSettings,
             swiftSettings: commonSwiftSettings
         ),
