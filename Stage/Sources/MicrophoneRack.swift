@@ -209,7 +209,7 @@ public final class MicrophoneRack: @unchecked Sendable {
     @ObservationIgnored private let inputFilter: StageInputFilterBank
 
     public init(sampleRate: Double = 48_000) {
-        let cap = RoomTransfer.maxReceivers
+        let cap = GA.MIMORoomProcessor.maxReceivers
         // Strip 0 processes every mic when linked: its analyzer averages per-mic power spectra.
         strips = (0..<cap).map { MicrophoneStrip(rate: sampleRate, spectrumChannels: $0 == 0 ? cap : 1) }
         inputFilter = StageInputFilterBank(sampleRate: sampleRate, maxChannels: cap)
