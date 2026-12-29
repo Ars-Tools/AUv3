@@ -375,4 +375,110 @@ import UniformTypeIdentifiers
         #expect(render(view(mono, count: 1, compressor: false), to: nil))
         #expect(render(view(mono, count: 1, compressor: true), to: nil))
     }
+
+    @Test func externalModuleRoutesAndPrimaryScopeAcrossMonoStereoAndSurround5_1() {
+        #expect(MicrophoneChannelModule.allCases == [.equalizer, .compressor])
+        #expect(MicrophoneChannelModule.equalizer.id == "Equalizer")
+        #expect(MicrophoneChannelModule.compressor.id == "Compressor")
+
+        let palette: [Color] = [.red, .green, .blue, .orange, .purple, .cyan]
+
+        func modularView(
+            _ rack: MicrophoneRack,
+            count: Int,
+            selected: Int = 0,
+            titles: [String]? = nil,
+            module: MicrophoneChannelModule,
+            width: CGFloat = 1_000
+        ) -> some View {
+            MicrophoneChannelView(
+                rack: rack,
+                count: count,
+                selected: selected,
+                revision: 0,
+                titles: titles,
+                tint: { i, _ in palette[i % palette.count] },
+                inspect: { _ in },
+                beginEdit: {},
+                recordEdit: { _, _ in },
+                close: nil,
+                module: module
+            )
+            .frame(width: width, height: 720)
+        }
+
+        // 1. Module resolution overrides showsCompressor when module != nil
+        let monoRack = rack(linked: true)
+        let eqOverride = MicrophoneChannelView(
+            rack: monoRack, count: 1, selected: 0, revision: 0,
+            inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+            close: nil, showsCompressor: true, module: .equalizer
+        )
+        let compOverride = MicrophoneChannelView(
+            rack: monoRack, count: 1, selected: 0, revision: 0,
+            inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+            close: nil, showsCompressor: false, module: .compressor
+        )
+        #expect(!eqOverride.isCompressor)
+        #expect(compOverride.isCompressor)
+
+        // 2. 1ch Mono (Equalizer & Compressor, close: nil)
+        for mod in MicrophoneChannelModule.allCases {
+            #expect(render(modularView(monoRack, count: 1, module: mod), to: nil))
+        }
+
+        // 3. 2ch Stereo (Linked & Unlinked; wide inline pills + narrow compact menu fallback) + 1-click unlink
+        let stereoRack = MicrophoneRack()
+        stereoRack.prepare(sampleRate: 48_000, maxChannels: 2, maxFrames: 512)
+        stereoRack.strips[0].gainDB = -3.5
+        #expect(stereoRack.linked)
+
+        for mod in MicrophoneChannelModule.allCases {
+            #expect(render(modularView(stereoRack, count: 2, selected: 0, module: mod, width: 1_000), to: nil))
+            #expect(render(modularView(stereoRack, count: 2, selected: 0, module: mod, width: 460), to: nil))
+        }
+
+        var beginCount = 0
+        var inspectedIndex: Int?
+        let interactiveStereo = MicrophoneChannelView(
+            rack: stereoRack, count: 2, selected: 0, revision: 0,
+            inspect: { inspectedIndex = $0 },
+            beginEdit: { beginCount += 1 },
+            recordEdit: { _, _ in },
+            close: nil,
+            module: .equalizer
+        )
+        interactiveStereo.selectChannel(1)
+        #expect(!stereoRack.linked)
+        #expect(beginCount == 1)
+        #expect(inspectedIndex == 1)
+        #expect(abs(stereoRack.strips[1].gainDB - (-3.5)) < 1e-9)
+
+        interactiveStereo.selectChannel(0)
+        #expect(!stereoRack.linked)
+        #expect(beginCount == 1)
+        #expect(inspectedIndex == 0)
+
+        for mod in MicrophoneChannelModule.allCases {
+            #expect(render(modularView(stereoRack, count: 2, selected: 1, module: mod, width: 1_000), to: nil))
+            #expect(render(modularView(stereoRack, count: 2, selected: 1, module: mod, width: 460), to: nil))
+        }
+
+        // 4. 6ch 5.1 Surround with LFE mask (Linked & Unlinked, compact menu fallback for count > 4)
+        let surround = StageChannel.surround5_1()
+        let surroundTitles = surround.map(\.menuTitle)
+        let surroundRack = MicrophoneRack()
+        surroundRack.prepare(sampleRate: 48_000, maxChannels: 6, maxFrames: 512)
+        surroundRack.setLFEChannelMask(surround.lfeBitmask)
+        #expect(surroundRack.lfeChannelMask != 0)
+
+        for mod in MicrophoneChannelModule.allCases {
+            #expect(render(modularView(surroundRack, count: 6, selected: 0, titles: surroundTitles, module: mod), to: nil))
+        }
+
+        surroundRack.setLinked(false, from: 3)
+        for mod in MicrophoneChannelModule.allCases {
+            #expect(render(modularView(surroundRack, count: 6, selected: 3, titles: surroundTitles, module: mod), to: nil))
+        }
+    }
 }

@@ -5,6 +5,12 @@ import Panels
 import Style
 import SwiftUI
 
+public enum MicrophoneChannelModule: String, CaseIterable, Identifiable, Sendable {
+    case equalizer  = "Equalizer"
+    case compressor = "Compressor"
+    public var id: String { rawValue }
+}
+
 /// Microphone channel rack. With Link Processing off and more than one microphone, every channel stays
 /// visible: the EQ page overlays all channels' curves on one Bode plot (the selected channel is editable)
 /// above a stack of compact channel rows, and the Comp page stacks one compressor row per channel.
@@ -13,19 +19,25 @@ public struct MicrophoneChannelView: View {
     private let rack: MicrophoneRack
     private let count, selected, revision: Int
     private let inspect: (Int) -> Void
-    private let beginEdit, close: () -> Void
+    private let beginEdit: () -> Void
+    private let close: (() -> Void)?
     private let recordEdit: ([SingleEffectState], Int) -> Void
     private let tint: ((Int, Int) -> Color)?
     private let titles: [String]?
+    private let module: MicrophoneChannelModule?
 
-    public init(rack: MicrophoneRack, count: Int, selected: Int, revision: Int,
-                titles: [String]? = nil,
-                tint: ((Int, Int) -> Color)? = nil,
-                inspect: @escaping (Int) -> Void, beginEdit: @escaping () -> Void,
-                recordEdit: @escaping ([SingleEffectState], Int) -> Void,
-                close: @escaping () -> Void, showsCompressor: Bool = false) {
+    public init(
+        rack: MicrophoneRack, count: Int, selected: Int, revision: Int,
+        titles: [String]? = nil,
+        tint: ((Int, Int) -> Color)? = nil,
+        inspect: @escaping (Int) -> Void, beginEdit: @escaping () -> Void,
+        recordEdit: @escaping ([SingleEffectState], Int) -> Void,
+        close: (() -> Void)? = nil,
+        showsCompressor: Bool = false,
+        module: MicrophoneChannelModule? = nil
+    ) {
         self.rack = rack
-        _compressorSelected = State(initialValue: showsCompressor)
+        _compressorSelected = State(initialValue: module == .compressor || showsCompressor)
         self.count = min(max(1, count), rack.strips.count)
         self.selected = selected
         self.revision = revision
@@ -35,9 +47,13 @@ public struct MicrophoneChannelView: View {
         self.beginEdit = beginEdit
         self.recordEdit = recordEdit
         self.close = close
+        self.module = module
     }
 
     @State private var compressorSelected: Bool
+
+    /// Resolved active module (`module` when externally header-switched, else internal `@State`).
+    var isCompressor: Bool { module.map { $0 == .compressor } ?? compressorSelected }
 
     /// Every channel is shown at once when processing is independent per microphone.
     var isStacked: Bool { count > 1 && !rack.linked }
@@ -47,32 +63,7 @@ public struct MicrophoneChannelView: View {
         let visibleMask: UInt32 = count >= 32 ? 0xFFFF_FFFF : ((1 << UInt32(count)) - 1)
         let hasLFE = (rack.lfeChannelMask & visibleMask) != 0
         VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                TabButton(title: "EQ", isSelected: !compressorSelected, accent: scopeColor(i)) { compressorSelected = false }
-                TabButton(title: "Comp", isSelected: compressorSelected, accent: scopeColor(i)) { compressorSelected = true }
-                if count > 1 {
-                    TabButton(title: "Link Processing", isSelected: rack.linked) {
-                        beginEdit()
-                        rack.setLinked(!rack.linked, from: i)
-                    }.help("Link gain, EQ and compression across all microphones")
-                }
-                TabButton(title: "DC Cut", isSelected: rack.dcCutEnabled) {
-                    beginEdit()
-                    rack.dcCutEnabled.toggle()
-                }.help("8 Hz Butterworth high-pass filter removing subsonic DC bias ahead of EQ and compression")
-                if hasLFE {
-                    TabButton(title: "LFE 120 Hz", isSelected: rack.lfeSafetyLPFEnabled) {
-                        beginEdit()
-                        rack.lfeSafetyLPFEnabled.toggle()
-                    }.help("120 Hz Linkwitz–Riley subwoofer safety low-pass filter on LFE channels. Turn off when chaining an external DAW crossover.")
-                }
-                TabButton(title: "Bypass All", isSelected: rack.bypassed) {
-                    beginEdit()
-                    rack.bypassed.toggle()
-                }.help("Bypass EQ and compression (keeps DC Cut and LFE 120 Hz settings)")
-                Spacer()
-                PushButton("Stage", icon: "xmark") { close() }
-            }
+            toolbar(selected: i, hasLFE: hasLFE)
             Group {
                 if isStacked {
                     stacked(selected: i)
@@ -87,6 +78,148 @@ public struct MicrophoneChannelView: View {
         .padding(16)
         .foregroundStyle(theme.surface.primaryText)
         .background(theme.surface.canvasBackground)
+    }
+
+    // MARK: Sub-Toolbar & Primary Channel Scope
+
+    @ViewBuilder
+    private func toolbar(selected i: Int, hasLFE: Bool) -> some View {
+        ViewThatFits(in: .horizontal) {
+            if count <= 4 {
+                toolbarRow(compactScopeMenu: false, selected: i, hasLFE: hasLFE)
+            }
+            toolbarRow(compactScopeMenu: true, selected: i, hasLFE: hasLFE)
+        }
+    }
+
+    private func toolbarRow(compactScopeMenu: Bool, selected i: Int, hasLFE: Bool) -> some View {
+        HStack(spacing: 8) {
+            if module == nil {
+                HStack(spacing: 6) {
+                    TabButton(title: "EQ", isSelected: !isCompressor, accent: scopeColor(i)) {
+                        compressorSelected = false
+                    }
+                    TabButton(title: "Comp", isSelected: isCompressor, accent: scopeColor(i)) {
+                        compressorSelected = true
+                    }
+                }
+                .fixedSize(horizontal: !compactScopeMenu, vertical: false)
+
+                Divider().frame(height: 16)
+            }
+
+            if count > 1 {
+                scopeControls(compactMenu: compactScopeMenu, selected: i)
+                    .fixedSize(horizontal: !compactScopeMenu, vertical: false)
+
+                Divider().frame(height: 16)
+            }
+
+            HStack(spacing: 6) {
+                TabButton(title: "DC Cut", isSelected: rack.dcCutEnabled) {
+                    beginEdit()
+                    rack.dcCutEnabled.toggle()
+                }
+                .help("8 Hz Butterworth high-pass filter removing subsonic DC bias ahead of EQ and compression")
+
+                if hasLFE {
+                    TabButton(title: "LFE 120 Hz", isSelected: rack.lfeSafetyLPFEnabled) {
+                        beginEdit()
+                        rack.lfeSafetyLPFEnabled.toggle()
+                    }
+                    .help("120 Hz Linkwitz–Riley subwoofer safety low-pass filter on LFE channels. Turn off when chaining an external DAW crossover.")
+                }
+
+                TabButton(title: "Bypass All", isSelected: rack.bypassed) {
+                    beginEdit()
+                    rack.bypassed.toggle()
+                }
+                .help("Bypass EQ and compression (keeps DC Cut and LFE 120 Hz settings)")
+            }
+            .fixedSize(horizontal: !compactScopeMenu, vertical: false)
+
+            Spacer(minLength: 4)
+
+            if let close {
+                PushButton("Stage", icon: "xmark") { close() }
+                    .fixedSize(horizontal: !compactScopeMenu, vertical: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func scopeControls(compactMenu: Bool, selected i: Int) -> some View {
+        HStack(spacing: 6) {
+            TabButton(
+                title: "Link Processing",
+                isSelected: rack.linked,
+                accent: theme.surface.primaryAccent
+            ) {
+                beginEdit()
+                rack.setLinked(!rack.linked, from: i)
+            }
+            .help("Link gain, EQ and compression across all microphones")
+
+            if compactMenu {
+                Menu {
+                    Button {
+                        if !rack.linked {
+                            beginEdit()
+                            rack.setLinked(true, from: i)
+                        }
+                    } label: {
+                        if rack.linked {
+                            Label("Link Processing", systemImage: "checkmark")
+                        } else {
+                            Text("Link Processing")
+                        }
+                    }
+                    Divider()
+                    ForEach(0..<count, id: \.self) { idx in
+                        let isActive = !rack.linked && idx == i
+                        Button {
+                            selectChannel(idx)
+                        } label: {
+                            if isActive {
+                                Label(mic(idx), systemImage: "checkmark")
+                            } else {
+                                Text(mic(idx))
+                            }
+                        }
+                    }
+                } label: {
+                    MenuLabel(
+                        rack.linked ? "All (\(count) Ch)" : mic(i),
+                        accent: scopeColor(i)
+                    )
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .help("Select an individual microphone channel or link all channels")
+            } else {
+                ForEach(0..<count, id: \.self) { idx in
+                    TabButton(
+                        title: mic(idx),
+                        isSelected: !rack.linked && idx == i,
+                        accent: channelColor(idx)
+                    ) {
+                        selectChannel(idx)
+                    }
+                    .help("Edit \(mic(idx)) individually")
+                }
+            }
+        }
+    }
+
+    func selectChannel(_ idx: Int) {
+        guard (0..<count).contains(idx) else { return }
+        if rack.linked {
+            beginEdit()
+            rack.setLinked(false, from: idx)
+            inspect(idx)
+        } else {
+            inspect(idx)
+        }
     }
 
     // MARK: Linked or single microphone
@@ -119,7 +252,7 @@ public struct MicrophoneChannelView: View {
     }
 
     @ViewBuilder private func singleControls(_ strip: MicrophoneStrip, accent: Color) -> some View {
-        if compressorSelected {
+        if isCompressor {
             CompressorView(compressor: strip.compressor, accent: accent)
         } else {
             ParametricEQView(eq: strip.eq, plotMinHeight: 148, plotMaxHeight: 206,
@@ -130,7 +263,7 @@ public struct MicrophoneChannelView: View {
     // MARK: Independent channels, all visible
 
     @ViewBuilder private func stacked(selected i: Int) -> some View {
-        if compressorSelected {
+        if isCompressor {
             scrollingWhenNeeded {
                 VStack(spacing: 6) {
                     ForEach(0..<count, id: \.self) { index in
