@@ -573,4 +573,69 @@ import UniformTypeIdentifiers
             to: nil
         ))
     }
+
+    @Test func microphoneHandlesGroupInspectCallbackFallbackAndMinimumDragDistance() {
+        #expect(MicrophoneHandles.dragMinimumDistance == 5)
+
+        let positions = [SIMD3<Double>(-0.30, 0.0, 1.15), SIMD3<Double>(0.30, 0.0, 1.15)]
+        let limits: [ClosedRange<Double>] = [-2.0...2.0, -2.0...2.0, 0.2...2.5]
+        let proj = ViewportProjection(size: CGSize(width: 480, height: 320), matrix: matrix_identity_float4x4)
+        let preview = GestureState<MicrophoneMove?>(initialValue: nil)
+
+        // 1. Default `inspectGroup == nil` falls back to `inspect(selection)`
+        var inspectedIndex: Int?
+        let fallbackHandles = MicrophoneHandles(
+            positions: positions,
+            selection: 1,
+            preview: preview,
+            drag: StageDrag(),
+            projection: proj,
+            plane: 0.80,
+            limits: limits,
+            tint: { i, _ in i == 0 ? .red : .blue },
+            inspect: { inspectedIndex = $0 },
+            commit: { _ in }
+        )
+        fallbackHandles.triggerGroupInspect()
+        #expect(inspectedIndex == 1)
+
+        // 2. Explicit `inspectGroup` invokes `inspectGroup()` without calling per-mic `inspect`
+        inspectedIndex = nil
+        var groupCalls = 0
+        let groupHandlesA = MicrophoneHandles(
+            positions: positions,
+            selection: 1,
+            preview: preview,
+            drag: StageDrag(),
+            projection: proj,
+            plane: 0.80,
+            limits: limits,
+            tint: { i, _ in i == 0 ? .red : .blue },
+            inspect: { inspectedIndex = $0 },
+            inspectGroup: { groupCalls += 1 },
+            commit: { _ in }
+        )
+        groupHandlesA.triggerGroupInspect()
+        #expect(groupCalls == 1)
+        #expect(inspectedIndex == nil)
+
+        let groupHandlesB = MicrophoneHandles(
+            positions: positions,
+            selection: 0,
+            preview: preview,
+            drag: StageDrag(),
+            projection: proj,
+            plane: 0.80,
+            limits: limits,
+            labels: ["L", "R"],
+            tint: { i, _ in i == 0 ? .red : .blue },
+            inspect: { inspectedIndex = $0 },
+            commit: { _ in },
+            inspectGroup: { groupCalls += 1 }
+        )
+        groupHandlesB.triggerGroupInspect()
+        #expect(groupCalls == 2)
+        #expect(inspectedIndex == nil)
+        #expect(render(groupHandlesB, to: nil))
+    }
 }

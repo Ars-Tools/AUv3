@@ -161,6 +161,8 @@ public struct MicrophoneMove: Sendable {
 }
 
 public struct MicrophoneHandles: View {
+    static let dragMinimumDistance: CGFloat = 5
+
     @Environment(\.instrumentTheme) private var theme
     private let microphones: [SIMD3<Double>]
     private let selection: Int
@@ -170,6 +172,7 @@ public struct MicrophoneHandles: View {
     private let plane: Double
     private let limits: [ClosedRange<Double>]
     private let inspect: (Int) -> Void
+    private let inspectGroup: (() -> Void)?
     private let commit: (MicrophoneMove?) -> Void
     private let tint: (Int, Int) -> Color
     private let labels: [String]?
@@ -178,7 +181,8 @@ public struct MicrophoneHandles: View {
                 drag: StageDrag, projection: ViewportProjection, plane: Double, limits: [ClosedRange<Double>],
                 labels: [String]? = nil,
                 tint: @escaping (Int, Int) -> Color, inspect: @escaping (Int) -> Void,
-                commit: @escaping (MicrophoneMove?) -> Void) {
+                commit: @escaping (MicrophoneMove?) -> Void,
+                inspectGroup: (() -> Void)? = nil) {
         microphones = positions
         self.selection = selection
         micPreview = preview
@@ -189,7 +193,38 @@ public struct MicrophoneHandles: View {
         self.labels = labels
         self.tint = tint
         self.inspect = inspect
+        self.inspectGroup = inspectGroup
         self.commit = commit
+    }
+
+    public init(positions: [SIMD3<Double>], selection: Int, preview: GestureState<MicrophoneMove?>,
+                drag: StageDrag, projection: ViewportProjection, plane: Double, limits: [ClosedRange<Double>],
+                labels: [String]? = nil,
+                tint: @escaping (Int, Int) -> Color, inspect: @escaping (Int) -> Void,
+                inspectGroup: (() -> Void)?,
+                commit: @escaping (MicrophoneMove?) -> Void) {
+        self.init(
+            positions: positions,
+            selection: selection,
+            preview: preview,
+            drag: drag,
+            projection: projection,
+            plane: plane,
+            limits: limits,
+            labels: labels,
+            tint: tint,
+            inspect: inspect,
+            commit: commit,
+            inspectGroup: inspectGroup
+        )
+    }
+
+    func triggerGroupInspect() {
+        if let inspectGroup {
+            inspectGroup()
+        } else {
+            inspect(selection)
+        }
     }
 
     public var body: some View {
@@ -227,11 +262,14 @@ public struct MicrophoneHandles: View {
             .padding(.horizontal, 7).padding(.vertical, 4)
             .background(theme.surface.recessedWell.opacity(0.92), in: Capsule())
             .overlay(Capsule().strokeBorder(allColor.opacity(0.85)))
-            .frame(minWidth: 40, minHeight: 36)
+            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
             .gesture(centroidVerticalDrag(projection: projection))
-            .help("Drag vertically to raise or lower all microphones together")
+            .onTapGesture { triggerGroupInspect() }
+            .help("Click to inspect microphone settings. Drag vertically to raise or lower all microphones together.")
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel("Microphone array collective height")
+            .accessibilityAction { triggerGroupInspect() }
             .position(topScreen)
         }
 
@@ -243,11 +281,13 @@ public struct MicrophoneHandles: View {
                 .padding(7)
                 .background(theme.surface.recessedWell.opacity(0.94), in: Circle())
                 .overlay(Circle().strokeBorder(allColor, lineWidth: 1.3))
-                .frame(width: 42, height: 42)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
                 .gesture(centroidHorizontalDrag(projection: projection))
-                .help("Drag center axis to move all microphones together on the horizontal plane")
+                .onTapGesture { triggerGroupInspect() }
+                .help("Click to inspect microphone settings. Drag center axis to move all microphones together on the horizontal plane.")
                 .accessibilityLabel("Microphone array center horizontal position")
+                .accessibilityAction { triggerGroupInspect() }
                 .position(baseScreen)
         }
 
@@ -259,11 +299,13 @@ public struct MicrophoneHandles: View {
                 .padding(7)
                 .background(theme.surface.recessedWell.opacity(0.94), in: Circle())
                 .overlay(Circle().strokeBorder(allColor, lineWidth: 1.3))
-                .frame(width: 42, height: 42)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
                 .gesture(directionVectorRotateDrag(projection: projection))
-                .help("Drag aim vector to rotate the microphone array horizontally around its center")
+                .onTapGesture { triggerGroupInspect() }
+                .help("Click to inspect microphone settings. Drag aim vector to rotate the microphone array horizontally around its center.")
                 .accessibilityLabel("Microphone array horizontal rotation")
+                .accessibilityAction { triggerGroupInspect() }
                 .position(tipScreen)
         }
     }
@@ -300,8 +342,9 @@ public struct MicrophoneHandles: View {
                 .contentShape(Circle())
                 .gesture(micDrag(index, projection: projection, plane: plane))
                 .onTapGesture { inspect(index) }
-                .help("Drag to move \(label) on the horizontal plane")
+                .help("Select for coordinates, or drag to move \(label) on the horizontal plane.")
                 .accessibilityLabel("Microphone \(label) horizontal placement")
+                .accessibilityAction { inspect(index) }
                 .position(handle)
             }
 
@@ -347,7 +390,7 @@ public struct MicrophoneHandles: View {
             }
             return MicrophoneMove(from: microphones, index: index, to: target, drag: options.withModifiers, limits: limits)
         }
-        return DragGesture(minimumDistance: 3, coordinateSpace: .global)
+        return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)
             .updating(micPreview) { event, state, _ in state = resolve(event.translation) }
             .onEnded { (event: DragGesture.Value) in commit(resolve(event.translation)) }
     }
@@ -369,7 +412,7 @@ public struct MicrophoneHandles: View {
                 limits: self.limits
             )
         }
-        return DragGesture(minimumDistance: 3, coordinateSpace: .global)
+        return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)
             .updating(micPreview) { event, state, _ in state = resolve(event.translation) }
             .onEnded { event in commit(resolve(event.translation)) }
     }
@@ -387,7 +430,7 @@ public struct MicrophoneHandles: View {
                 limits: self.limits
             )
         }
-        return DragGesture(minimumDistance: 3, coordinateSpace: .global)
+        return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)
             .updating(micPreview) { event, state, _ in state = resolve(event.translation) }
             .onEnded { event in commit(resolve(event.translation)) }
     }
@@ -408,7 +451,7 @@ public struct MicrophoneHandles: View {
                 limits: self.limits
             )
         }
-        return DragGesture(minimumDistance: 3, coordinateSpace: .global)
+        return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)
             .updating(micPreview) { event, state, _ in state = resolve(event.translation) }
             .onEnded { event in commit(resolve(event.translation)) }
     }
