@@ -25,6 +25,7 @@ public struct MicrophoneChannelView: View {
     private let tint: ((Int, Int) -> Color)?
     private let titles: [String]?
     private let module: MicrophoneChannelModule?
+    let showsInputFilters: Bool
 
     public init(
         rack: MicrophoneRack, count: Int, selected: Int, revision: Int,
@@ -34,7 +35,8 @@ public struct MicrophoneChannelView: View {
         recordEdit: @escaping ([SingleEffectState], Int) -> Void,
         close: (() -> Void)? = nil,
         showsCompressor: Bool = false,
-        module: MicrophoneChannelModule? = nil
+        module: MicrophoneChannelModule? = nil,
+        showsInputFilters: Bool = true
     ) {
         self.rack = rack
         _compressorSelected = State(initialValue: module == .compressor || showsCompressor)
@@ -48,6 +50,7 @@ public struct MicrophoneChannelView: View {
         self.recordEdit = recordEdit
         self.close = close
         self.module = module
+        self.showsInputFilters = showsInputFilters
     }
 
     @State private var compressorSelected: Bool
@@ -61,7 +64,7 @@ public struct MicrophoneChannelView: View {
     public var body: some View {
         let i = min(count - 1, max(0, selected))
         let visibleMask: UInt32 = count >= 32 ? 0xFFFF_FFFF : ((1 << UInt32(count)) - 1)
-        let hasLFE = (rack.lfeChannelMask & visibleMask) != 0
+        let hasLFE = showsInputFilters && (rack.lfeChannelMask & visibleMask) != 0
         VStack(spacing: 12) {
             toolbar(selected: i, hasLFE: hasLFE)
             Group {
@@ -116,18 +119,20 @@ public struct MicrophoneChannelView: View {
             }
 
             HStack(spacing: 6) {
-                TabButton(title: "DC Cut", isSelected: rack.dcCutEnabled) {
-                    beginEdit()
-                    rack.dcCutEnabled.toggle()
-                }
-                .help("8 Hz Butterworth high-pass filter removing subsonic DC bias ahead of EQ and compression")
-
-                if hasLFE {
-                    TabButton(title: "LFE 120 Hz", isSelected: rack.lfeSafetyLPFEnabled) {
+                if showsInputFilters {
+                    TabButton(title: "DC Cut", isSelected: rack.dcCutEnabled) {
                         beginEdit()
-                        rack.lfeSafetyLPFEnabled.toggle()
+                        rack.dcCutEnabled.toggle()
                     }
-                    .help("120 Hz Linkwitz–Riley subwoofer safety low-pass filter on LFE channels. Turn off when chaining an external DAW crossover.")
+                    .help("8 Hz Butterworth high-pass filter removing subsonic DC bias ahead of EQ and compression")
+
+                    if hasLFE {
+                        TabButton(title: "LFE 120 Hz", isSelected: rack.lfeSafetyLPFEnabled) {
+                            beginEdit()
+                            rack.lfeSafetyLPFEnabled.toggle()
+                        }
+                        .help("120 Hz Linkwitz–Riley subwoofer safety low-pass filter on LFE channels. Turn off when chaining an external DAW crossover.")
+                    }
                 }
 
                 TabButton(title: "Bypass All", isSelected: rack.bypassed) {

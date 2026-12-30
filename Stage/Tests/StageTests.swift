@@ -481,4 +481,96 @@ import UniformTypeIdentifiers
             #expect(render(modularView(surroundRack, count: 6, selected: 3, titles: surroundTitles, module: mod), to: nil))
         }
     }
+
+    @Test func showsInputFiltersFlagControlsToolbarButtonsAcrossLayouts() throws {
+        let surround = StageChannel.surround5_1()
+        let surroundTitles = surround.map(\.menuTitle)
+        let surroundRack = MicrophoneRack()
+        surroundRack.prepare(sampleRate: 48_000, maxChannels: 6, maxFrames: 512)
+        surroundRack.setLFEChannelMask(surround.lfeBitmask)
+
+        // Default `showsInputFilters` is true for backward compatibility; explicit false hides DC Cut & LFE 120 Hz.
+        let defaultView = MicrophoneChannelView(
+            rack: surroundRack, count: 6, selected: 0, revision: 0,
+            titles: surroundTitles,
+            inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in }
+        )
+        let hiddenView = MicrophoneChannelView(
+            rack: surroundRack, count: 6, selected: 0, revision: 0,
+            titles: surroundTitles,
+            inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+            close: nil, module: .equalizer, showsInputFilters: false
+        )
+        #expect(defaultView.showsInputFilters)
+        #expect(!hiddenView.showsInputFilters)
+
+        func pngBytes(_ view: some View) -> Data? {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            guard let cg = renderer.cgImage else { return nil }
+            let buf = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(buf, UTType.png.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            CGImageDestinationAddImage(dest, cg, nil)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return buf as Data
+        }
+
+        // Compare identical 5.1 layout with showsInputFilters: true vs false — both render cleanly and differ in the header bar.
+        let withFiltersPNG = try #require(pngBytes(
+            MicrophoneChannelView(
+                rack: surroundRack, count: 6, selected: 0, revision: 0,
+                titles: surroundTitles,
+                inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+                close: nil, module: .equalizer, showsInputFilters: true
+            ).frame(width: 900, height: 520)
+        ))
+        let withoutFiltersPNG = try #require(pngBytes(
+            MicrophoneChannelView(
+                rack: surroundRack, count: 6, selected: 0, revision: 0,
+                titles: surroundTitles,
+                inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+                close: nil, module: .equalizer, showsInputFilters: false
+            ).frame(width: 900, height: 520)
+        ))
+        #expect(!withFiltersPNG.isEmpty && !withoutFiltersPNG.isEmpty)
+        #expect(withFiltersPNG != withoutFiltersPNG)
+
+        // Render mono (count == 1, module != nil, close == nil), stereo (wide & compact), and unlinked 5.1 with showsInputFilters: false.
+        let monoRack = rack(linked: true)
+        for mod in [nil] + MicrophoneChannelModule.allCases.map(Optional.some) {
+            #expect(render(
+                MicrophoneChannelView(
+                    rack: monoRack, count: 1, selected: 0, revision: 0,
+                    inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+                    close: nil, module: mod, showsInputFilters: false
+                ).frame(width: 720, height: 520),
+                to: nil
+            ))
+        }
+
+        let stereoRack = rack(linked: false)
+        for width in [CGFloat(900), CGFloat(460)] {
+            #expect(render(
+                MicrophoneChannelView(
+                    rack: stereoRack, count: 2, selected: 1, revision: 0,
+                    inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+                    close: nil, module: .compressor, showsInputFilters: false
+                ).frame(width: width, height: 560),
+                to: nil
+            ))
+        }
+
+        surroundRack.setLinked(false, from: 3)
+        #expect(render(
+            MicrophoneChannelView(
+                rack: surroundRack, count: 6, selected: 3, revision: 0,
+                titles: surroundTitles,
+                inspect: { _ in }, beginEdit: {}, recordEdit: { _, _ in },
+                close: nil, module: .compressor, showsInputFilters: false
+            ).frame(width: 900, height: 720),
+            to: nil
+        ))
+    }
 }
