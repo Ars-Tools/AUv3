@@ -78,15 +78,158 @@ import UniformTypeIdentifiers
         #expect(abs(lfeMean) < 0.015)
         #expect(lfeRMS > 0.16 && lfeRMS < 0.19)
 
-        // Opt-out both filters -> bit-exact pass-through
+        // Opt-out DC Cut and toggle ch3 LFE mode off -> bit-exact pass-through
         rack.dcCutEnabled = false
-        rack.lfeSafetyLPFEnabled = false
+        rack.setLFE(false, forChannel: 3)
+        #expect(rack.hasExplicitLFEMask && !rack.isLFE(channel: 3) && rack.lfeChannelMask == 0)
         var passthrough = (0..<6).map { _ in [Float](repeating: 0.42, count: 256) }
         passthrough.withUnsafeMutableBufferPointer { outer in
             let ptrs = (0..<6).map { outer[$0].withUnsafeMutableBufferPointer { $0.baseAddress! } }
             ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: 256) }
         }
         #expect(passthrough[0][255] == 0.42 && passthrough[3][255] == 0.42)
+    }
+
+    @Test func perChannelLFEModeIsolationCh0CollisionCodableAndUndoHelper() throws {
+        let sr = 48_000.0
+        let rack = MicrophoneRack(sampleRate: sr)
+        rack.prepare(sampleRate: sr, maxChannels: 4, maxFrames: 1_024)
+        rack.dcCutEnabled = false
+
+        // Configure linked main mics (+6 dB gain, active EQ) before toggling Channel 0 to LFE.
+        rack.strips[0].gainDB = 6.0
+        rack.strips[0].eq.isBypassed = false
+        rack.strips[0].eq.bands[2].frequencyHz = 1_000.0
+        rack.strips[0].eq.bands[2].gainDB = 6.0
+
+        // Toggle Channel 0 -> LFE while linked == true: ch0 gets clean bypassed ch0LFEStrip; ch1..3 keep linked strips[0].
+        rack.setLFE(true, forChannel: 0)
+        #expect(rack.linked && rack.isLinked)
+        #expect(rack.hasExplicitLFEMask && rack.isLFE(channel: 0) && !rack.isLFE(channel: 1))
+        let ch0Strip = rack.strip(forChannel: 0)
+        let mainStrip = rack.strip(forChannel: 1)
+        #expect(ch0Strip !== mainStrip)
+        #expect(ch0Strip.gainDB == 0 && ch0Strip.eq.isBypassed && ch0Strip.compressor.isBypassed)
+        #expect(mainStrip.gainDB == 6.0 && !mainStrip.eq.isBypassed)
+
+        // Render 8192 frames of 40 Hz + 1.5 kHz across [Ch0=LFE, Ch1=MainL, Ch2=MainR]
+        let frames = 8_192
+        var bufs = (0..<3).map { _ in [Float](repeating: 0, count: frames) }
+        for f in 0..<frames {
+            let t = Double(f) / sr
+            let sig = Float(0.20 * sin(2.0 * .pi * 40.0 * t) + 0.20 * sin(2.0 * .pi * 1_500.0 * t))
+            for ch in 0..<3 { bufs[ch][f] = sig }
+        }
+        bufs.withUnsafeMutableBufferPointer { outer in
+            let ptrs = (0..<3).map { outer[$0].withUnsafeMutableBufferPointer { $0.baseAddress! } }
+            ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: frames) }
+        }
+        let tail = (frames - 2_048)..<frames
+        let ch0RMS = sqrt(bufs[0][tail].reduce(0) { $0 + $1 * $1 } / Float(tail.count))
+        let ch1RMS = sqrt(bufs[1][tail].reduce(0) { $0 + $1 * $1 } / Float(tail.count))
+        // Ch0 LFE strips 1.5 kHz via 120 Hz LR4 and stays at 0 dB (~0.20 / sqrt(2) = 0.1414); Ch1 Main is +6 dB boosted (> 0.35).
+        #expect(ch0RMS > 0.12 && ch0RMS < 0.16)
+        #expect(ch1RMS > 0.35)
+
+        // Edit ch0 LFE strip independently, unlink and relink -> ch0 LFE strip stays isolated.
+        ch0Strip.gainDB = -3.0
+        rack.setLinked(false, from: 1)
+        #expect(rack.strip(forChannel: 0).gainDB == -3.0)
+        #expect(rack.strip(forChannel: 1).gainDB == 6.0 && rack.strip(forChannel: 2).gainDB == 6.0)
+        rack.strip(forChannel: 2).gainDB = 3.0
+        rack.setLinked(true, from: 2)
+        #expect(rack.strip(forChannel: 0).gainDB == -3.0)
+        #expect(rack.strip(forChannel: 1).gainDB == 3.0)
+
+        // Explicit LFE mask persists in MicrophoneState; replacingStripState updates ch0 LFE & linked bus independently.
+        let prevMain = mainStrip.capture()
+        mainStrip.eq.outputGainDB = 4.5
+        let prevCh0 = ch0Strip.capture()
+        ch0Strip.eq.isBypassed = false
+        ch0Strip.eq.outputGainDB = -5.0
+
+        var captured = rack.captureState()
+        #expect(captured.lfeChannelMask == 1)
+        let data = try JSONEncoder().encode(captured)
+        let decoded = try JSONDecoder().decode(MicrophoneState.self, from: data)
+        #expect(decoded == captured)
+
+        captured.replacingStripState(prevMain, forRecordKey: MicrophoneState.linkedRecordKey)
+        captured.replacingStripState(prevCh0, forRecordKey: 0)
+        rack.applyState(captured)
+        #expect(rack.isLFE(channel: 0) && rack.hasExplicitLFEMask)
+        #expect(abs(rack.strip(forChannel: 1).eq.outputGainDB - 0.0) < 1e-9)
+        #expect(rack.strip(forChannel: 0).eq.isBypassed && abs(rack.strip(forChannel: 0).eq.outputGainDB - 0.0) < 1e-9)
+
+        // Implicit hardware LFE mask (`explicit: false`) encodes `lfeChannelMask == nil` and restores hardware fallback.
+        let hwRack = MicrophoneRack(sampleRate: sr)
+        hwRack.setLFEChannelMask(1 << 3, explicit: false)
+        #expect(!hwRack.hasExplicitLFEMask && hwRack.isLFE(channel: 3))
+        let hwSnap = hwRack.captureState()
+        #expect(hwSnap.lfeChannelMask == nil)
+        hwRack.setLFE(true, forChannel: 1)
+        #expect(hwRack.hasExplicitLFEMask && hwRack.lfeChannelMask == ((1 << 3) | (1 << 1)))
+        hwRack.applyState(hwSnap)
+        #expect(!hwRack.hasExplicitLFEMask && hwRack.lfeChannelMask == (1 << 3))
+
+        // Legacy JSON containing obsolete `lfeSafetyLPFEnabled` decodes cleanly.
+        let legacyJSON = #"{"masterBypassed":false,"modules":[],"dcCutEnabled":true,"lfeSafetyLPFEnabled":false}"#.data(using: .utf8)!
+        let legacyState = try JSONDecoder().decode(MicrophoneState.self, from: legacyJSON)
+        #expect(legacyState.lfeChannelMask == nil && legacyState.dcCutEnabled == true)
+    }
+
+    @Test func lfeExclusionFromArrayAxisAndCollectiveMoves() throws {
+        let limits: [ClosedRange<Double>] = [-2.5...3.5, -2.5...3.5, 0.2...3.0]
+
+        // 1. 0 non-LFE mics (both LFE) & 1 non-LFE mic (Stereo [Main, LFE]): axis and group rotation are nil.
+        let pair = [SIMD3<Double>(0.48, -0.32, 1.18), SIMD3<Double>(1.04, -0.32, 1.18)]
+        #expect(MicrophoneArrayAxis(microphones: pair, lfeChannelMask: 0b11) == nil)
+        #expect(MicrophoneMove(translatingAll: pair, selectedIndex: 0, by: SIMD3(0.2, 0, 0), drag: StageDrag(), limits: limits, lfeChannelMask: 0b11) == nil)
+        #expect(MicrophoneArrayAxis(microphones: pair, lfeChannelMask: 0b10) == nil)
+        #expect(MicrophoneMove(rotatingAll: pair, selectedIndex: 0, byAngleRadians: 0.4, limits: limits, lfeChannelMask: 0b10) == nil)
+        let singleMainMove = try #require(
+            MicrophoneMove(translatingAll: pair, selectedIndex: 0, by: SIMD3(0.5, 0.2, 0.1), drag: StageDrag(), limits: limits, lfeChannelMask: 0b10)
+        )
+        #expect(abs(singleMainMove.positions[0].x - 0.98) < 1e-9)
+        #expect(singleMainMove.positions[1] == pair[1])
+
+        // 2. 2.1 layout where Channel 0 is LFE parked right at the +X/+Y/+Z corner wall: [LFE, L, R]
+        let lfeCorner = SIMD3<Double>(3.49, 3.49, 2.99)
+        let mics2_1 = [lfeCorner, pair[0], pair[1]]
+        let maskCh0: UInt32 = 0b001
+        let axis2_1 = try #require(MicrophoneArrayAxis(microphones: mics2_1, plane: 0.80, lfeChannelMask: maskCh0))
+        let refAxis = try #require(MicrophoneArrayAxis(microphones: pair, plane: 0.80))
+        #expect(simd_distance(axis2_1.centroidXY, refAxis.centroidXY) < 1e-9)
+        #expect(abs(axis2_1.maxZ - refAxis.maxZ) < 1e-9)
+        #expect(simd_distance(axis2_1.forwardXY, refAxis.forwardXY) < 1e-9)
+
+        // Collective translation ignores LFE at corner wall and leaves LFE untouched.
+        let translated = try #require(
+            MicrophoneMove(translatingAll: mics2_1, selectedIndex: 1, by: SIMD3(0.5, 0.5, 0.3), drag: StageDrag(), limits: limits, lfeChannelMask: maskCh0)
+        )
+        #expect(translated.positions[0] == lfeCorner)
+        #expect(abs(translated.positions[1].x - (pair[0].x + 0.5)) < 1e-9)
+        #expect(abs(translated.positions[2].z - (pair[1].z + 0.3)) < 1e-9)
+
+        // Collective rotation rotates only non-LFE mics around non-LFE centroid and leaves LFE untouched.
+        let rotated = try #require(
+            MicrophoneMove(rotatingAll: mics2_1, selectedIndex: 1, byAngleRadians: .pi / 2.0, limits: limits, lfeChannelMask: maskCh0)
+        )
+        #expect(rotated.positions[0] == lfeCorner)
+        #expect(abs(simd_distance(rotated.positions[1], rotated.positions[2]) - simd_distance(pair[0], pair[1])) < 1e-9)
+
+        // Option-drag (`drag.linked = true`) on Main L moves Main L+R without LFE; on LFE moves only LFE.
+        let linkedMainDrag = try #require(
+            MicrophoneMove(from: mics2_1, index: 1, to: pair[0] + SIMD3(0.2, 0, 0), drag: StageDrag(linked: true), limits: limits, lfeChannelMask: maskCh0)
+        )
+        #expect(linkedMainDrag.positions[0] == lfeCorner)
+        #expect(abs(linkedMainDrag.positions[2].x - (pair[1].x + 0.2)) < 1e-9)
+
+        let linkedLFEDrag = try #require(
+            MicrophoneMove(from: mics2_1, index: 0, to: lfeCorner - SIMD3(0.3, 0, 0), drag: StageDrag(linked: true), limits: limits, lfeChannelMask: maskCh0)
+        )
+        #expect(abs(linkedLFEDrag.positions[0].x - (lfeCorner.x - 0.3)) < 1e-9)
+        #expect(linkedLFEDrag.positions[1] == pair[0] && linkedLFEDrag.positions[2] == pair[1])
     }
 
     @Test func geometryUsesSceneCoordinates() {
@@ -474,9 +617,33 @@ import UniformTypeIdentifiers
 
         for mod in MicrophoneChannelModule.allCases {
             #expect(render(modularView(surroundRack, count: 6, selected: 0, titles: surroundTitles, module: mod), to: nil))
+            // Viewing independent LFE channel 3 while Link Processing remains ON
+            #expect(render(modularView(surroundRack, count: 6, selected: 3, titles: surroundTitles, module: mod), to: nil))
         }
 
-        surroundRack.setLinked(false, from: 3)
+        // Selecting LFE ch 3 while linked keeps Link Processing ON; clicking non-LFE ch 0 from LFE returns to linked main mics;
+        // clicking non-LFE ch 1 while already viewing linked main mics unlinks.
+        var surroundBegins = 0
+        var surroundInspected: Int?
+        let surroundFromMain = MicrophoneChannelView(
+            rack: surroundRack, count: 6, selected: 0, revision: 0, titles: surroundTitles,
+            inspect: { surroundInspected = $0 }, beginEdit: { surroundBegins += 1 }, recordEdit: { _, _ in },
+            close: nil, module: .equalizer
+        )
+        surroundFromMain.selectChannel(3)
+        #expect(surroundRack.linked && surroundBegins == 0 && surroundInspected == 3)
+
+        let surroundFromLFE = MicrophoneChannelView(
+            rack: surroundRack, count: 6, selected: 3, revision: 0, titles: surroundTitles,
+            inspect: { surroundInspected = $0 }, beginEdit: { surroundBegins += 1 }, recordEdit: { _, _ in },
+            close: nil, module: .equalizer
+        )
+        surroundFromLFE.selectChannel(0)
+        #expect(surroundRack.linked && surroundBegins == 0 && surroundInspected == 0)
+
+        surroundFromMain.selectChannel(1)
+        #expect(!surroundRack.linked && surroundBegins == 1 && surroundInspected == 1)
+
         for mod in MicrophoneChannelModule.allCases {
             #expect(render(modularView(surroundRack, count: 6, selected: 3, titles: surroundTitles, module: mod), to: nil))
         }

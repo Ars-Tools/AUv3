@@ -24,23 +24,73 @@ public struct SingleEffectState: Codable, Equatable, Sendable {
 
 /// Complete serializable state of the microphone processing
 public struct MicrophoneState: Codable, Equatable, Sendable {
+    /// Record key passed to `MicrophoneChannelView`'s `recordEdit` callback when editing the linked main-mics bus.
+    public static let linkedRecordKey: Int = -1
+
     public var masterBypassed: Bool
     public var modules: [SingleEffectState]
     public var independent: [[SingleEffectState]]?
     public var gainsDB: [Double]?
     public var dcCutEnabled: Bool?
-    public var lfeSafetyLPFEnabled: Bool?
+    /// Explicit per-channel LFE bitmask override (`nil` when no explicit override was set, allowing host layout fallback).
+    public var lfeChannelMask: UInt32?
+    public var isLinked: Bool?
+    public var lfeStrips: [Int: [SingleEffectState]]?
+    public var lfeGainsDB: [Int: Double]?
 
     public init(
         masterBypassed: Bool = false,
         modules: [SingleEffectState] = [],
+        independent: [[SingleEffectState]]? = nil,
+        gainsDB: [Double]? = nil,
         dcCutEnabled: Bool? = nil,
-        lfeSafetyLPFEnabled: Bool? = nil
+        lfeChannelMask: UInt32? = nil,
+        isLinked: Bool? = nil,
+        lfeStrips: [Int: [SingleEffectState]]? = nil,
+        lfeGainsDB: [Int: Double]? = nil
     ) {
         self.masterBypassed = masterBypassed
         self.modules = modules
+        self.independent = independent
+        self.gainsDB = gainsDB
         self.dcCutEnabled = dcCutEnabled
-        self.lfeSafetyLPFEnabled = lfeSafetyLPFEnabled
+        self.lfeChannelMask = lfeChannelMask
+        self.isLinked = isLinked
+        self.lfeStrips = lfeStrips
+        self.lfeGainsDB = lfeGainsDB
+    }
+
+    /// Replaces the serialized module states for `key` (`-1` / `Self.linkedRecordKey` for linked main mics,
+    /// or `0..<cap` for an unlinked or independent LFE channel).
+    public mutating func replacingStripState(_ previous: [SingleEffectState], forRecordKey key: Int) {
+        if key < 0 {
+            modules = previous
+            return
+        }
+        let resolvedLinked = isLinked ?? (independent == nil)
+        let chIsLFE = (lfeStrips?[key] != nil)
+            || (key < 32 && (((lfeChannelMask ?? 0) & (1 << UInt32(key))) != 0))
+
+        if chIsLFE || resolvedLinked {
+            if key == 0 && !chIsLFE {
+                modules = previous
+            } else {
+                var dict = lfeStrips ?? [:]
+                dict[key] = previous
+                lfeStrips = dict
+            }
+            if key >= 1, var ind = independent, ind.indices.contains(key - 1) {
+                ind[key - 1] = previous
+                independent = ind
+            }
+        } else {
+            if key == 0 {
+                modules = previous
+            } else if var ind = independent, ind.indices.contains(key - 1) {
+                ind[key - 1] = previous
+                independent = ind
+            }
+        }
     }
 }
 
@@ -181,17 +231,29 @@ public final class MicrophoneStrip: @unchecked Sendable {
             }
         }
     }
+
+    fileprivate func resetToCleanBypass() {
+        gainDB = 0
+        eq.resetDefaults()
+        eq.isBypassed = true
+        eq.reset()
+        compressor.resetDefaults()
+        compressor.isBypassed = true
+        compressor.reset()
+    }
 }
 
 @Observable
 public final class MicrophoneRack: @unchecked Sendable {
     public let strips: [MicrophoneStrip]
+    private let ch0LFEStrip: MicrophoneStrip
     public var parametricEQ: ParametricEQ { strips[0].eq }
     public var compressor: Compressor { strips[0].compressor }
     public var allModules: [any EffectProcessor] { strips[0].modules }
     public private(set) var linked = true {
         didSet { linkedRT.store(linked, ordering: .releasing) }
     }
+    public var isLinked: Bool { linked }
     public var bypassed = false {
         didSet { bypassedRT.store(bypassed, ordering: .releasing) }
     }
@@ -199,28 +261,100 @@ public final class MicrophoneRack: @unchecked Sendable {
     public var dcCutEnabled = true {
         didSet { inputFilter.setDCCutEnabled(dcCutEnabled) }
     }
-    /// Applies a `120 Hz` 4th-order Linkwitz–Riley subwoofer safety low-pass filter on `.1` LFE channels ahead of EQ and compression.
-    public var lfeSafetyLPFEnabled = true {
-        didSet { inputFilter.setLFESafetyLPFEnabled(lfeSafetyLPFEnabled) }
-    }
+    /// Per-channel `.1` LFE bitmask (`120 Hz` 4th-order Linkwitz–Riley LPF + independent strip excluded from `Link Processing` and `"All"` array moves).
     public private(set) var lfeChannelMask: UInt32 = 0
+    /// True when the LFE channel mask was explicitly set/toggled by the user or preset rather than inferred from hardware layout.
+    public private(set) var hasExplicitLFEMask: Bool = false
+
+    @ObservationIgnored private var hardwareLFEMask: UInt32 = 0
     @ObservationIgnored private let linkedRT = Atomic<Bool>(true)
     @ObservationIgnored private let bypassedRT = Atomic<Bool>(false)
+    @ObservationIgnored private let lfeMaskRT = Atomic<UInt32>(0)
+    @ObservationIgnored private let nonLFEPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
     @ObservationIgnored private let inputFilter: StageInputFilterBank
 
     public init(sampleRate: Double = 48_000) {
         let cap = GA.MIMORoomProcessor.maxReceivers
-        // Strip 0 processes every mic when linked: its analyzer averages per-mic power spectra.
+        // Strip 0 processes non-LFE mics when linked: its analyzer averages per-mic power spectra.
         strips = (0..<cap).map { MicrophoneStrip(rate: sampleRate, spectrumChannels: $0 == 0 ? cap : 1) }
+        ch0LFEStrip = MicrophoneStrip(rate: sampleRate, spectrumChannels: 1)
+        nonLFEPtrs = .allocate(capacity: cap)
         inputFilter = StageInputFilterBank(sampleRate: sampleRate, maxChannels: cap)
     }
 
-    /// Sets the CoreAudio `.1` LFE channel bitmask (`0` for Stereo or Discrete N-channel; bit `c` for `LFEScreen`/`LFE2`).
-    public func setLFEChannelMask(_ mask: UInt32) {
-        if lfeChannelMask != mask {
-            lfeChannelMask = mask
+    deinit {
+        nonLFEPtrs.deallocate()
+    }
+
+    private var validChannelBitmask: UInt32 {
+        strips.count >= 32 ? 0xFFFF_FFFF : ((1 << UInt32(strips.count)) - 1)
+    }
+
+    public func isLFE(channel: Int) -> Bool {
+        guard channel >= 0 && channel < 32 && channel < strips.count else { return false }
+        return (lfeChannelMask & (1 << UInt32(channel))) != 0
+    }
+
+    public func strip(forChannel channel: Int) -> MicrophoneStrip {
+        let clamped = min(max(0, channel), strips.count - 1)
+        if clamped == 0 && isLFE(channel: 0) {
+            return ch0LFEStrip
         }
-        inputFilter.setLFEChannelMask(mask)
+        if linked && !isLFE(channel: clamped) {
+            return strips[0]
+        }
+        return strips[clamped]
+    }
+
+    /// Toggles per-channel LFE mode (`120 Hz` 4th-order Linkwitz–Riley LPF + independent strip), marking `hasExplicitLFEMask = true`.
+    public func setLFE(_ enabled: Bool, forChannel channel: Int, resetStripToBypass: Bool = true) {
+        guard channel >= 0 && channel < 32 && channel < strips.count else { return }
+        let bit: UInt32 = 1 << UInt32(channel)
+        let nextMask = enabled ? (lfeChannelMask | bit) : (lfeChannelMask & ~bit)
+        applyLFEMask(nextMask, explicit: true, resetNewLFEToBypass: resetStripToBypass)
+    }
+
+    /// Sets the LFE channel bitmask (`explicit: false` for hardware `AVAudioChannelLayout` sync; `explicit: true` for user/preset override).
+    public func setLFEChannelMask(_ mask: UInt32, explicit: Bool = false, resetNewLFEToBypass: Bool = true) {
+        let sanitized = mask & validChannelBitmask
+        if !explicit {
+            hardwareLFEMask = sanitized
+        }
+        applyLFEMask(sanitized, explicit: explicit, resetNewLFEToBypass: resetNewLFEToBypass)
+    }
+
+    private func applyLFEMask(_ mask: UInt32, explicit: Bool, resetNewLFEToBypass: Bool) {
+        let sanitized = mask & validChannelBitmask
+        let oldMask = lfeChannelMask
+        let newlyEnabled = sanitized & ~oldMask
+        let newlyDisabled = oldMask & ~sanitized
+
+        if hasExplicitLFEMask != explicit {
+            hasExplicitLFEMask = explicit
+        }
+
+        // Preserve unlinked Channel 0 state across ch0LFEStrip <-> strips[0] when not resetting to bypass.
+        if (newlyEnabled & 1) != 0 && !resetNewLFEToBypass && !linked {
+            ch0LFEStrip.restore(strips[0].capture(), gain: strips[0].gainDB)
+        } else if (newlyDisabled & 1) != 0 && !linked {
+            strips[0].restore(ch0LFEStrip.capture(), gain: ch0LFEStrip.gainDB)
+        }
+
+        if lfeChannelMask != sanitized {
+            lfeChannelMask = sanitized
+            lfeMaskRT.store(sanitized, ordering: .releasing)
+            inputFilter.setLFEChannelMask(sanitized)
+            // Compact non-LFE slot assignment on strips[0] changed: clear biquad/sidechain memory.
+            strips[0].eq.reset()
+            strips[0].compressor.reset()
+        }
+
+        if resetNewLFEToBypass && newlyEnabled != 0 {
+            for ch in 0..<min(32, strips.count) where (newlyEnabled & (1 << UInt32(ch))) != 0 {
+                let target = (ch == 0) ? ch0LFEStrip : strips[ch]
+                target.resetToCleanBypass()
+            }
+        }
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int = 2, maxFrames: Int = 4096) {
@@ -228,6 +362,7 @@ public final class MicrophoneRack: @unchecked Sendable {
         for (i, strip) in strips.enumerated() {
             strip.prepare(sampleRate, i == 0 ? maxChannels : 1, maxFrames)
         }
+        ch0LFEStrip.prepare(sampleRate, 1, maxFrames)
     }
 
     public func reset() {
@@ -236,32 +371,74 @@ public final class MicrophoneRack: @unchecked Sendable {
             strip.eq.reset()
             strip.compressor.reset()
         }
+        ch0LFEStrip.eq.reset()
+        ch0LFEStrip.compressor.reset()
     }
 
     public func resetAllToCleanDefaults() { applyState(nil) }
 
     public func setLinked(_ value: Bool, from index: Int) {
         guard linked != value, strips.indices.contains(index) else { return }
-        let source = strips[value ? index : 0]
-        let settings = source.capture()
         if value {
-            if index != 0 { strips[0].restore(settings, gain: source.gainDB) }
+            // Copy from `index` if it is non-LFE; otherwise copy from the first non-LFE channel.
+            let srcChannel: Int? = !isLFE(channel: index)
+                ? index
+                : strips.indices.first(where: { !isLFE(channel: $0) })
+            if let srcChannel, srcChannel != 0 {
+                let source = strips[srcChannel]
+                strips[0].restore(source.capture(), gain: source.gainDB)
+            }
+            strips[0].eq.reset()
+            strips[0].compressor.reset()
         } else {
-            for strip in strips.dropFirst() { strip.restore(settings, gain: source.gainDB) }
+            let linkedSettings = strips[0].capture()
+            let linkedGain = strips[0].gainDB
+            for i in 1..<strips.count where !isLFE(channel: i) {
+                strips[i].restore(linkedSettings, gain: linkedGain)
+            }
         }
         linked = value
     }
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
         guard frameCount > 0, let base = channels.baseAddress, channels.count <= strips.count else { return }
+        let count = min(channels.count, strips.count)
         inputFilter.process(channels: channels, frameCount: frameCount)
         let isLinked = linkedRT.load(ordering: .acquiring)
-        if bypassedRT.load(ordering: .acquiring) {
+        let isMasterBypassed = bypassedRT.load(ordering: .acquiring)
+        let lfeMask = lfeMaskRT.load(ordering: .acquiring)
+
+        if isMasterBypassed {
             if isLinked {
-                strips[0].eq.spectrumTap.pushChannels(channels, count: frameCount)
+                if lfeMask == 0 {
+                    strips[0].eq.spectrumTap.pushChannels(channels, count: frameCount)
+                } else {
+                    var nonLFECount = 0
+                    for i in 0..<count {
+                        let chIsLFE = (i < 32) && ((lfeMask & (1 << UInt32(i))) != 0)
+                        if chIsLFE {
+                            let lfeStrip = (i == 0) ? ch0LFEStrip : strips[i]
+                            lfeStrip.eq.spectrumTap.pushChannels(
+                                UnsafeBufferPointer(start: base.advanced(by: i), count: 1),
+                                count: frameCount
+                            )
+                        } else {
+                            nonLFEPtrs[nonLFECount] = base[i]
+                            nonLFECount += 1
+                        }
+                    }
+                    if nonLFECount > 0 {
+                        strips[0].eq.spectrumTap.pushChannels(
+                            UnsafeBufferPointer(start: nonLFEPtrs, count: nonLFECount),
+                            count: frameCount
+                        )
+                    }
+                }
             } else {
-                for i in 0..<min(channels.count, strips.count) {
-                    strips[i].eq.spectrumTap.pushChannels(
+                for i in 0..<count {
+                    let chIsLFE = (i < 32) && ((lfeMask & (1 << UInt32(i))) != 0)
+                    let target = (i == 0 && chIsLFE) ? ch0LFEStrip : strips[i]
+                    target.eq.spectrumTap.pushChannels(
                         UnsafeBufferPointer(start: base.advanced(by: i), count: 1),
                         count: frameCount
                     )
@@ -269,11 +446,31 @@ public final class MicrophoneRack: @unchecked Sendable {
             }
             return
         }
+
         if isLinked {
-            strips[0].process(channels, frameCount)
+            if lfeMask == 0 {
+                strips[0].process(channels, frameCount)
+            } else {
+                var nonLFECount = 0
+                for i in 0..<count {
+                    let chIsLFE = (i < 32) && ((lfeMask & (1 << UInt32(i))) != 0)
+                    if chIsLFE {
+                        let lfeStrip = (i == 0) ? ch0LFEStrip : strips[i]
+                        lfeStrip.process(UnsafeBufferPointer(start: base.advanced(by: i), count: 1), frameCount)
+                    } else {
+                        nonLFEPtrs[nonLFECount] = base[i]
+                        nonLFECount += 1
+                    }
+                }
+                if nonLFECount > 0 {
+                    strips[0].process(UnsafeBufferPointer(start: nonLFEPtrs, count: nonLFECount), frameCount)
+                }
+            }
         } else {
-            for i in 0..<min(channels.count, strips.count) {
-                strips[i].process(UnsafeBufferPointer(start: base.advanced(by: i), count: 1), frameCount)
+            for i in 0..<count {
+                let chIsLFE = (i < 32) && ((lfeMask & (1 << UInt32(i))) != 0)
+                let target = (i == 0 && chIsLFE) ? ch0LFEStrip : strips[i]
+                target.process(UnsafeBufferPointer(start: base.advanced(by: i), count: 1), frameCount)
             }
         }
     }
@@ -467,29 +664,76 @@ public final class MicrophoneRack: @unchecked Sendable {
     }
 
     public func captureState() -> MicrophoneState {
+        var lfeMods: [Int: [SingleEffectState]] = [:]
+        var lfeGains: [Int: Double] = [:]
+        for ch in 0..<min(32, strips.count) where isLFE(channel: ch) {
+            let s = (ch == 0) ? ch0LFEStrip : strips[ch]
+            lfeMods[ch] = s.capture()
+            lfeGains[ch] = s.gainDB
+        }
+
         var state = MicrophoneState(
             masterBypassed: bypassed,
             modules: strips[0].capture(),
             dcCutEnabled: dcCutEnabled,
-            lfeSafetyLPFEnabled: lfeSafetyLPFEnabled
+            lfeChannelMask: hasExplicitLFEMask ? lfeChannelMask : nil,
+            isLinked: linked,
+            lfeStrips: lfeMods.isEmpty ? nil : lfeMods,
+            lfeGainsDB: lfeGains.isEmpty ? nil : lfeGains
         )
-        if !linked { state.independent = strips.dropFirst().map { $0.capture() } }
-        state.gainsDB = strips.prefix(linked ? 1 : strips.count).map(\.gainDB)
+        if !linked {
+            state.independent = (1..<strips.count).map { strips[$0].capture() }
+            state.gainsDB = (0..<strips.count).map { ch in
+                ((ch == 0 && isLFE(channel: 0)) ? ch0LFEStrip : strips[ch]).gainDB
+            }
+        } else {
+            state.gainsDB = [strips[0].gainDB]
+        }
         return state
     }
 
     public func applyState(_ state: MicrophoneState?) {
+        if let explicitMask = state?.lfeChannelMask {
+            applyLFEMask(explicitMask, explicit: true, resetNewLFEToBypass: false)
+        } else {
+            applyLFEMask(hardwareLFEMask, explicit: false, resetNewLFEToBypass: false)
+        }
+
+        let resolvedLinked = state?.isLinked ?? (state?.independent == nil)
         let gains = state?.gainsDB ?? []
-        strips[0].restore(state?.modules ?? [], gain: gains.first ?? 0)
+        let ch0NonLFEGain = (isLFE(channel: 0) && !resolvedLinked) ? 0 : (gains.first ?? 0)
+        strips[0].restore(state?.modules ?? [], gain: ch0NonLFEGain)
+
         if let extra = state?.independent {
-            for (i, strip) in strips.dropFirst().enumerated() {
-                strip.restore(extra.indices.contains(i) ? extra[i] : state?.modules ?? [],
-                              gain: gains.indices.contains(i+1) ? gains[i+1] : 0)
+            for (idx, strip) in strips.dropFirst().enumerated() {
+                let ch = idx + 1
+                let mods = state?.lfeStrips?[ch] ?? (extra.indices.contains(idx) ? extra[idx] : (state?.modules ?? []))
+                let gain = state?.lfeGainsDB?[ch] ?? (gains.indices.contains(ch) ? gains[ch] : 0)
+                strip.restore(mods, gain: gain)
+            }
+        } else {
+            for ch in 1..<strips.count {
+                if isLFE(channel: ch) {
+                    strips[ch].restore(state?.lfeStrips?[ch] ?? [], gain: state?.lfeGainsDB?[ch] ?? 0)
+                } else {
+                    strips[ch].restore([], gain: 0)
+                }
             }
         }
-        linked = state?.independent == nil
+
+        if isLFE(channel: 0) {
+            let fallbackMods = (!resolvedLinked) ? (state?.modules ?? []) : []
+            let fallbackGain = (!resolvedLinked) ? (gains.first ?? 0) : 0
+            ch0LFEStrip.restore(
+                state?.lfeStrips?[0] ?? fallbackMods,
+                gain: state?.lfeGainsDB?[0] ?? fallbackGain
+            )
+        } else {
+            ch0LFEStrip.restore([], gain: 0)
+        }
+
+        linked = resolvedLinked
         bypassed = state?.masterBypassed ?? false
         dcCutEnabled = state?.dcCutEnabled ?? true
-        lfeSafetyLPFEnabled = state?.lfeSafetyLPFEnabled ?? true
     }
 }

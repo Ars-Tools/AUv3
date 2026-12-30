@@ -31,60 +31,80 @@ public struct MicrophoneMove: Sendable {
     public let index: Int
     public let positions: [SIMD3<Double>]
 
+    @inline(__always)
+    private static func isLFEIndex(_ index: Int, mask: UInt32) -> Bool {
+        index >= 0 && index < 32 && ((mask & (1 << UInt32(index))) != 0)
+    }
+
     public init?(from microphones: [SIMD3<Double>], index: Int, to target: SIMD3<Double>, drag: StageDrag,
-                 limits: [ClosedRange<Double>]) {
+                 limits: [ClosedRange<Double>], lfeChannelMask: UInt32 = 0) {
         guard limits.count == 3, microphones.indices.contains(index) else { return nil }
-        let group = drag.linked && microphones.count > 1 ? microphones.indices : index..<(index + 1)
+        let members: [Int]
+        if drag.linked && microphones.count > 1 && !Self.isLFEIndex(index, mask: lfeChannelMask) {
+            let nonLFE = microphones.indices.filter { !Self.isLFEIndex($0, mask: lfeChannelMask) }
+            members = nonLFE.isEmpty ? [index] : nonLFE
+        } else {
+            members = [index]
+        }
         var delta = (target - microphones[index]) * drag.sensitivity
         for axis in 0..<3 {
             guard delta[axis].isFinite else { return nil }
             if delta[axis] == 0 { continue }
-            for member in group {
+            for member in members {
                 let start = microphones[member][axis]
                 let bounds = limits[axis]
                 delta[axis] = min(bounds.upperBound - start, max(bounds.lowerBound - start, delta[axis]))
             }
         }
         var result = microphones
-        for member in group { result[member] += delta }
+        for member in members { result[member] += delta }
         self.index = index
         self.positions = result
     }
 
-    /// Rigidly translates the entire microphone array (`0..<count`) by `rawDelta * drag.sensitivity`,
-    /// clamping uniformly against `limits` so inter-microphone spacing never distorts.
+    /// Rigidly translates all non-LFE microphones (`0..<count` excluding `lfeChannelMask`) by `rawDelta * drag.sensitivity`,
+    /// clamping uniformly against `limits` so inter-microphone spacing never distorts while LFE microphones stay fixed.
     public init?(
         translatingAll microphones: [SIMD3<Double>],
         selectedIndex: Int,
         by rawDelta: SIMD3<Double>,
         drag: StageDrag,
-        limits: [ClosedRange<Double>]
+        limits: [ClosedRange<Double>],
+        lfeChannelMask: UInt32 = 0
     ) {
-        guard limits.count == 3, !microphones.isEmpty else { return nil }
+        let members = microphones.indices.filter { !Self.isLFEIndex($0, mask: lfeChannelMask) }
+        guard limits.count == 3, !members.isEmpty else { return nil }
         let safeIdx = min(max(0, selectedIndex), microphones.count - 1)
         var delta = rawDelta * drag.sensitivity
         for axis in 0..<3 {
             guard delta[axis].isFinite else { return nil }
             if delta[axis] == 0 { continue }
-            for m in microphones {
+            for member in members {
+                let m = microphones[member]
                 let bounds = limits[axis]
                 delta[axis] = min(bounds.upperBound - m[axis], max(bounds.lowerBound - m[axis], delta[axis]))
             }
         }
+        var result = microphones
+        for member in members { result[member] += delta }
         self.index = safeIdx
-        self.positions = microphones.map { $0 + delta }
+        self.positions = result
     }
 
-    /// Rigidly rotates the entire microphone array in the horizontal XY plane around its XY centroid so the forward aim
-    /// vector turns toward `aimPointXY` (scaled by `drag.sensitivity`), preserving exact stereo/surround geometry.
+    /// Rigidly rotates all non-LFE microphones in the horizontal XY plane around their XY centroid so the forward aim
+    /// vector turns toward `aimPointXY` (scaled by `drag.sensitivity`), preserving exact stereo/surround geometry while LFE microphones stay fixed.
     public init?(
         rotatingAll microphones: [SIMD3<Double>],
         selectedIndex: Int,
         toAimPoint aimPointXY: SIMD2<Double>,
         drag: StageDrag,
-        limits: [ClosedRange<Double>]
+        limits: [ClosedRange<Double>],
+        lfeChannelMask: UInt32 = 0
     ) {
-        guard limits.count == 3, let axis = MicrophoneArrayAxis(microphones: microphones) else { return nil }
+        guard limits.count == 3,
+              let axis = MicrophoneArrayAxis(microphones: microphones, lfeChannelMask: lfeChannelMask) else {
+            return nil
+        }
         guard aimPointXY.x.isFinite && aimPointXY.y.isFinite else { return nil }
         let safeIdx = min(max(0, selectedIndex), microphones.count - 1)
         let vx = aimPointXY.x - axis.centroidXY.x
@@ -104,7 +124,8 @@ public struct MicrophoneMove: Sendable {
             let s = sin(angle)
             let cx = axis.centroidXY.x
             let cy = axis.centroidXY.y
-            return microphones.map { p in
+            return microphones.enumerated().map { idx, p in
+                guard !Self.isLFEIndex(idx, mask: lfeChannelMask) else { return p }
                 let rx = p.x - cx
                 let ry = p.y - cy
                 return SIMD3(cx + rx * c - ry * s, cy + rx * s + ry * c, p.z)
@@ -114,7 +135,7 @@ public struct MicrophoneMove: Sendable {
         func withinBounds(_ pts: [SIMD3<Double>]) -> Bool {
             let xLim = limits[0]
             let yLim = limits[1]
-            for p in pts {
+            for (idx, p) in pts.enumerated() where !Self.isLFEIndex(idx, mask: lfeChannelMask) {
                 if !xLim.contains(p.x) || !yLim.contains(p.y) { return false }
             }
             return true
@@ -142,21 +163,32 @@ public struct MicrophoneMove: Sendable {
         self.positions = rotated(desiredDelta * lo)
     }
 
-    /// Convenience rotation by an explicit radian delta around the array's XY centroid.
+    /// Convenience rotation by an explicit radian delta around the non-LFE array's XY centroid.
     public init?(
         rotatingAll microphones: [SIMD3<Double>],
         selectedIndex: Int = 0,
         byAngleRadians deltaRadians: Double,
         drag: StageDrag = StageDrag(),
-        limits: [ClosedRange<Double>]
+        limits: [ClosedRange<Double>],
+        lfeChannelMask: UInt32 = 0
     ) {
-        guard let axis = MicrophoneArrayAxis(microphones: microphones), deltaRadians.isFinite else { return nil }
+        guard let axis = MicrophoneArrayAxis(microphones: microphones, lfeChannelMask: lfeChannelMask),
+              deltaRadians.isFinite else {
+            return nil
+        }
         let targetAngle = axis.forwardAngleRadians + deltaRadians
         let aim = SIMD2(
             axis.centroidXY.x + cos(targetAngle) * axis.vectorLength,
             axis.centroidXY.y + sin(targetAngle) * axis.vectorLength
         )
-        self.init(rotatingAll: microphones, selectedIndex: selectedIndex, toAimPoint: aim, drag: drag, limits: limits)
+        self.init(
+            rotatingAll: microphones,
+            selectedIndex: selectedIndex,
+            toAimPoint: aim,
+            drag: drag,
+            limits: limits,
+            lfeChannelMask: lfeChannelMask
+        )
     }
 }
 
@@ -176,10 +208,11 @@ public struct MicrophoneHandles: View {
     private let commit: (MicrophoneMove?) -> Void
     private let tint: (Int, Int) -> Color
     private let labels: [String]?
+    private let lfeChannelMask: UInt32
 
     public init(positions: [SIMD3<Double>], selection: Int, preview: GestureState<MicrophoneMove?>,
                 drag: StageDrag, projection: ViewportProjection, plane: Double, limits: [ClosedRange<Double>],
-                labels: [String]? = nil,
+                labels: [String]? = nil, lfeChannelMask: UInt32 = 0,
                 tint: @escaping (Int, Int) -> Color, inspect: @escaping (Int) -> Void,
                 commit: @escaping (MicrophoneMove?) -> Void,
                 inspectGroup: (() -> Void)? = nil) {
@@ -191,6 +224,7 @@ public struct MicrophoneHandles: View {
         self.plane = plane
         self.limits = limits
         self.labels = labels
+        self.lfeChannelMask = lfeChannelMask
         self.tint = tint
         self.inspect = inspect
         self.inspectGroup = inspectGroup
@@ -199,7 +233,7 @@ public struct MicrophoneHandles: View {
 
     public init(positions: [SIMD3<Double>], selection: Int, preview: GestureState<MicrophoneMove?>,
                 drag: StageDrag, projection: ViewportProjection, plane: Double, limits: [ClosedRange<Double>],
-                labels: [String]? = nil,
+                labels: [String]? = nil, lfeChannelMask: UInt32 = 0,
                 tint: @escaping (Int, Int) -> Color, inspect: @escaping (Int) -> Void,
                 inspectGroup: (() -> Void)?,
                 commit: @escaping (MicrophoneMove?) -> Void) {
@@ -212,6 +246,7 @@ public struct MicrophoneHandles: View {
             plane: plane,
             limits: limits,
             labels: labels,
+            lfeChannelMask: lfeChannelMask,
             tint: tint,
             inspect: inspect,
             commit: commit,
@@ -238,7 +273,7 @@ public struct MicrophoneHandles: View {
                         .zIndex(selected == index ? 3 : 1)
                 }
             }
-            if let axis = MicrophoneArrayAxis(microphones: livePositions, plane: plane) {
+            if let axis = MicrophoneArrayAxis(microphones: livePositions, plane: plane, lfeChannelMask: lfeChannelMask) {
                 arrayAxisHandles(axis: axis, projection: projection)
                     .zIndex(2)
             }
@@ -367,7 +402,7 @@ public struct MicrophoneHandles: View {
             .accessibilityValue(String(format: "%.3f m", position.z))
             .accessibilityAdjustableAction { direction in
                 let target = position + SIMD3(0, 0, direction == .increment ? 0.01 : -0.01)
-                commit(MicrophoneMove(from: microphones, index: index, to: target, drag: options, limits: limits))
+                commit(MicrophoneMove(from: microphones, index: index, to: target, drag: options, limits: limits, lfeChannelMask: lfeChannelMask))
             }
             .position(point)
         }
@@ -388,7 +423,14 @@ public struct MicrophoneHandles: View {
             } else {
                 target.z = projection.height(from: target, translation: translation.height)
             }
-            return MicrophoneMove(from: microphones, index: index, to: target, drag: options.withModifiers, limits: limits)
+            return MicrophoneMove(
+                from: microphones,
+                index: index,
+                to: target,
+                drag: options.withModifiers,
+                limits: limits,
+                lfeChannelMask: lfeChannelMask
+            )
         }
         return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)
             .updating(micPreview) { event, state, _ in state = resolve(event.translation) }
@@ -397,7 +439,7 @@ public struct MicrophoneHandles: View {
 
     private func centroidHorizontalDrag(projection: ViewportProjection) -> some Gesture {
         let resolve: (CGSize) -> MicrophoneMove? = { translation in
-            guard let axis = MicrophoneArrayAxis(microphones: self.microphones, plane: self.plane),
+            guard let axis = MicrophoneArrayAxis(microphones: self.microphones, plane: self.plane, lfeChannelMask: self.lfeChannelMask),
                   let start = projection.point(axis.basePoint),
                   let world = projection.horizontalPoint(
                       at: CGPoint(x: start.x + translation.width, y: start.y + translation.height),
@@ -409,7 +451,8 @@ public struct MicrophoneHandles: View {
                 selectedIndex: self.selection,
                 by: rawDelta,
                 drag: self.options.withModifiers,
-                limits: self.limits
+                limits: self.limits,
+                lfeChannelMask: self.lfeChannelMask
             )
         }
         return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)
@@ -419,7 +462,7 @@ public struct MicrophoneHandles: View {
 
     private func centroidVerticalDrag(projection: ViewportProjection) -> some Gesture {
         let resolve: (CGSize) -> MicrophoneMove? = { translation in
-            guard let axis = MicrophoneArrayAxis(microphones: self.microphones, plane: self.plane) else { return nil }
+            guard let axis = MicrophoneArrayAxis(microphones: self.microphones, plane: self.plane, lfeChannelMask: self.lfeChannelMask) else { return nil }
             let newTopZ = projection.height(from: axis.topPoint, translation: translation.height)
             let rawDelta = SIMD3(0.0, 0.0, newTopZ - axis.topPoint.z)
             return MicrophoneMove(
@@ -427,7 +470,8 @@ public struct MicrophoneHandles: View {
                 selectedIndex: self.selection,
                 by: rawDelta,
                 drag: self.options.withModifiers,
-                limits: self.limits
+                limits: self.limits,
+                lfeChannelMask: self.lfeChannelMask
             )
         }
         return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)
@@ -437,7 +481,7 @@ public struct MicrophoneHandles: View {
 
     private func directionVectorRotateDrag(projection: ViewportProjection) -> some Gesture {
         let resolve: (CGSize) -> MicrophoneMove? = { translation in
-            guard let axis = MicrophoneArrayAxis(microphones: self.microphones, plane: self.plane),
+            guard let axis = MicrophoneArrayAxis(microphones: self.microphones, plane: self.plane, lfeChannelMask: self.lfeChannelMask),
                   let start = projection.point(axis.directionTip),
                   let world = projection.horizontalPoint(
                       at: CGPoint(x: start.x + translation.width, y: start.y + translation.height),
@@ -448,7 +492,8 @@ public struct MicrophoneHandles: View {
                 selectedIndex: self.selection,
                 toAimPoint: SIMD2(world.x, world.y),
                 drag: self.options.withModifiers,
-                limits: self.limits
+                limits: self.limits,
+                lfeChannelMask: self.lfeChannelMask
             )
         }
         return DragGesture(minimumDistance: Self.dragMinimumDistance, coordinateSpace: .global)

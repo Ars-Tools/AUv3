@@ -5,7 +5,7 @@ import Synchronization
 /// Multi-channel `Float64` input conditioning filter bank (`MUTE.FSP` + `vDSP_biquadmD`)
 /// placed ahead of microphone strip Gain, Parametric EQ, and Compressor:
 /// - Section 0: 2nd-order Butterworth DC-cut high-pass (`8 Hz`) across active channels when `dcCutEnabled` is true.
-/// - Sections 1–2: 4th-order Linkwitz–Riley subwoofer safety low-pass (`120 Hz`) on channels marked in `lfeChannelMask` when `lfeSafetyLPFEnabled` is true.
+/// - Sections 1–2: 4th-order Linkwitz–Riley subwoofer low-pass (`120 Hz`) unconditionally active on every channel marked in `lfeChannelMask`.
 final class StageInputFilterBank: @unchecked Sendable {
     static let dcCutoffHz: Double = 8.0
     static let lfeCutoffHz: Double = 120.0
@@ -22,8 +22,8 @@ final class StageInputFilterBank: @unchecked Sendable {
     private let lfeCoeffs: UnsafeMutablePointer<Double>
     private let identityCoeffs: UnsafeMutablePointer<Double>
 
-    // Bit 0: dcCutEnabled, Bit 1: lfeSafetyLPFEnabled, Bits 32..63: lfeChannelMask.
-    private let desiredPacked = Atomic<UInt64>(0x3)
+    // Bit 0: dcCutEnabled, Bits 32..63: lfeChannelMask.
+    private let desiredPacked = Atomic<UInt64>(0x1)
     private var appliedPacked: UInt64 = .max
     private var wasBypassed: Bool = true
     private let resetRequested = Atomic<Bool>(true)
@@ -148,10 +148,6 @@ final class StageInputFilterBank: @unchecked Sendable {
         updateBits(clearMask: 0x1, setBits: enabled ? 0x1 : 0)
     }
 
-    func setLFESafetyLPFEnabled(_ enabled: Bool) {
-        updateBits(clearMask: 0x2, setBits: enabled ? 0x2 : 0)
-    }
-
     func setLFEChannelMask(_ mask: UInt32) {
         updateBits(clearMask: 0xFFFF_FFFF_0000_0000, setBits: UInt64(mask) << 32)
     }
@@ -169,7 +165,6 @@ final class StageInputFilterBank: @unchecked Sendable {
 
     private func syncSetupCoefficients(for packed: UInt64) {
         let dcOn = (packed & 0x1) != 0
-        let lfeOn = (packed & 0x2) != 0
         let lfeMask = UInt32(truncatingIfNeeded: packed >> 32)
         let sec0 = dcOn ? UnsafePointer(dcCoeffs) : UnsafePointer(identityCoeffs)
         for ch in 0..<capacity {
@@ -181,7 +176,7 @@ final class StageInputFilterBank: @unchecked Sendable {
                 1,
                 1
             )
-            let isChLFE = lfeOn && (ch < 32) && ((lfeMask & (1 << UInt32(ch))) != 0)
+            let isChLFE = (ch < 32) && ((lfeMask & (1 << UInt32(ch))) != 0)
             let sec12 = isChLFE ? UnsafePointer(lfeCoeffs) : UnsafePointer(identityCoeffs)
             vDSP_biquadm_SetCoefficientsDoubleD(
                 setup,
@@ -201,10 +196,9 @@ final class StageInputFilterBank: @unchecked Sendable {
 
         let packed = desiredPacked.load(ordering: .acquiring)
         let dcOn = (packed & 0x1) != 0
-        let lfeOn = (packed & 0x2) != 0
         let lfeMask = UInt32(truncatingIfNeeded: packed >> 32)
         let visibleMask: UInt32 = count >= 32 ? 0xFFFF_FFFF : ((1 << UInt32(count)) - 1)
-        let anyActiveLFE = lfeOn && ((lfeMask & visibleMask) != 0)
+        let anyActiveLFE = (lfeMask & visibleMask) != 0
 
         if !dcOn && !anyActiveLFE {
             wasBypassed = true
@@ -242,7 +236,7 @@ final class StageInputFilterBank: @unchecked Sendable {
             )
 
             for ch in 0..<count {
-                let chActive = dcOn || (lfeOn && ch < 32 && ((lfeMask & (1 << UInt32(ch))) != 0))
+                let chActive = dcOn || (ch < 32 && ((lfeMask & (1 << UInt32(ch))) != 0))
                 if chActive {
                     vDSP_vdpsp(
                         scratch.advanced(by: ch * Self.chunkFrames), 1,

@@ -39,14 +39,14 @@ public struct StageRenderContext: Sendable {
     }
 }
 
-/// Geometric center-of-gravity axis and horizontal forward aim vector inferred from `L`/`R` (`microphones[0]` & `microphones[1]`)
-/// whenever two or more microphones are active (`microphones.count >= 2`), requiring no extra persisted axis state.
+/// Geometric center-of-gravity axis and horizontal forward aim vector inferred from the first two non-LFE microphones
+/// whenever two or more non-LFE microphones are active, requiring no extra persisted axis state.
 public struct MicrophoneArrayAxis: Equatable, Sendable {
     public let centroidXY: SIMD2<Double>
     public let meanZ: Double
     public let maxZ: Double
     public let planeZ: Double
-    /// Unit horizontal forward direction perpendicular to the `L -> R` baseline (`normalize(-(y_R - y_L), x_R - x_L)`).
+    /// Unit horizontal forward direction perpendicular to the first two non-LFE microphones' baseline (`normalize(-(y_1 - y_0), x_1 - x_0)`).
     public let forwardXY: SIMD2<Double>
     public let vectorLength: Double
 
@@ -70,12 +70,16 @@ public struct MicrophoneArrayAxis: Equatable, Sendable {
         atan2(forwardXY.y, forwardXY.x)
     }
 
-    public init?(microphones: [SIMD3<Double>], plane: Double = 0.80) {
-        guard microphones.count >= 2 else { return nil }
-        let invN = 1.0 / Double(microphones.count)
+    public init?(microphones: [SIMD3<Double>], plane: Double = 0.80, lfeChannelMask: UInt32 = 0) {
+        let nonLFE = microphones.indices.filter { idx in
+            idx >= 32 || (lfeChannelMask & (1 << UInt32(idx))) == 0
+        }
+        guard nonLFE.count >= 2 else { return nil }
+        let invN = 1.0 / Double(nonLFE.count)
         var sum = SIMD3<Double>.zero
-        var hiZ = microphones[0].z
-        for m in microphones {
+        var hiZ = microphones[nonLFE[0]].z
+        for idx in nonLFE {
+            let m = microphones[idx]
             sum += m
             hiZ = max(hiZ, m.z)
         }
@@ -85,8 +89,10 @@ public struct MicrophoneArrayAxis: Equatable, Sendable {
         self.maxZ = hiZ
         self.planeZ = plane
 
-        let dx = microphones[1].x - microphones[0].x
-        let dy = microphones[1].y - microphones[0].y
+        let m0 = microphones[nonLFE[0]]
+        let m1 = microphones[nonLFE[1]]
+        let dx = m1.x - m0.x
+        let dy = m1.y - m0.y
         let rawF = SIMD2(-dy, dx)
         let norm = hypot(rawF.x, rawF.y)
         if norm > 1.0e-5 {
@@ -115,19 +121,22 @@ public struct RecordingGeometry: Equatable, Sendable {
     public let microphones: [SIMD3<Double>]
     public let tint: SIMD4<Float>
     public let plane: Double
+    public let lfeChannelMask: UInt32
 
     public init(
         layout: StageLayout,
         room: RoomDesign,
         microphones: [SIMD3<Double>],
         tint: SIMD4<Float>,
-        plane: Double = 0.80
+        plane: Double = 0.80,
+        lfeChannelMask: UInt32 = 0
     ) {
         self.layout = layout
         self.room = room
         self.microphones = microphones
         self.tint = tint
         self.plane = plane
+        self.lfeChannelMask = lfeChannelMask
     }
 
     func wireframe() -> LineMesh {
@@ -143,9 +152,12 @@ public struct RecordingGeometry: Equatable, Sendable {
             lines.box(minimum: p - radius, maximum: p + radius)
             lines.segment(p - SIMD3(0,0,radius.z), p - SIMD3(0,0,0.082))
         }
-        if let axis = MicrophoneArrayAxis(microphones: microphones, plane: plane) {
+        if let axis = MicrophoneArrayAxis(microphones: microphones, plane: plane, lfeChannelMask: lfeChannelMask) {
             let base = SIMD3<Float>(axis.basePoint)
-            for idx in 0..<min(2, microphones.count) {
+            let nonLFE = microphones.indices.filter { idx in
+                idx >= 32 || (lfeChannelMask & (1 << UInt32(idx))) == 0
+            }
+            for idx in nonLFE.prefix(2) {
                 let foot = SIMD3<Float>(Float(microphones[idx].x), Float(microphones[idx].y), Float(plane))
                 lines.segment(base, foot)
             }
@@ -155,7 +167,7 @@ public struct RecordingGeometry: Equatable, Sendable {
 
     /// Procedural 3D triangle mesh for the multi-mic centroid vertical axis and horizontal forward direction vector.
     func arrayAxisTriangles() -> [ColoredVertex] {
-        guard let axis = MicrophoneArrayAxis(microphones: microphones, plane: plane) else {
+        guard let axis = MicrophoneArrayAxis(microphones: microphones, plane: plane, lfeChannelMask: lfeChannelMask) else {
             return []
         }
         var tris: [ColoredVertex] = []
