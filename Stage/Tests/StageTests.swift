@@ -178,6 +178,60 @@ import UniformTypeIdentifiers
         #expect(legacyState.lfeChannelMask == nil && legacyState.dcCutEnabled == true)
     }
 
+    @Test func microphonePickupTraitsBatchGroupAndCodableRoundTrip() throws {
+        // 1. Declarative MicrophonePickup traits & StageChannel.defaultPickups
+        #expect(MicrophonePickup.allCases == [.omni, .cardioid, .lowFrequency])
+        #expect(MicrophonePickup.omni.polarCardioidWeight == 0.0 && MicrophonePickup.cardioid.polarCardioidWeight == 1.0 && MicrophonePickup.lowFrequency.polarCardioidWeight == 0.0)
+        #expect(MicrophonePickup.omni.lowPassCutoffHz == nil && MicrophonePickup.cardioid.lowPassCutoffHz == nil && MicrophonePickup.lowFrequency.lowPassCutoffHz == 120.0)
+        #expect(MicrophonePickup.omni.participatesInArrayGroup && MicrophonePickup.cardioid.participatesInArrayGroup && !MicrophonePickup.lowFrequency.participatesInArrayGroup)
+        #expect(MicrophonePickup.omni.participatesInLinkedProcessing && MicrophonePickup.cardioid.participatesInLinkedProcessing && !MicrophonePickup.lowFrequency.participatesInLinkedProcessing)
+        #expect(!MicrophonePickup.omni.defaultsInsertChainToBypass && !MicrophonePickup.cardioid.defaultsInsertChainToBypass && MicrophonePickup.lowFrequency.defaultsInsertChainToBypass)
+
+        let surround = StageChannel.surround5_1()
+        #expect(surround.defaultPickups == [.omni, .omni, .omni, .lowFrequency, .omni, .omni])
+
+        // 2. Hardware sync (`explicit: false`) + batch `setPickupForArrayGroup` skips `.lowFrequency`
+        let rack = MicrophoneRack(sampleRate: 48_000)
+        rack.setPickups(surround.defaultPickups, explicit: false)
+        #expect(!rack.hasExplicitPickups && rack.pickups(count: 6) == [.omni, .omni, .omni, .lowFrequency, .omni, .omni])
+        #expect(rack.lowPassChannelMask == (1 << 3) && rack.isolatedStripMask == (1 << 3) && rack.arrayExcludedChannelMask == (1 << 3))
+        #expect(rack.captureState().pickups == nil)
+
+        // Customize LFE ch 3 strip, then batch-switch array group to `.cardioid` -> ch 3 stays `.lowFrequency` & keeps its strip!
+        rack.strip(forChannel: 3).gainDB = -4.0
+        rack.strips[0].gainDB = 2.5
+        rack.setPickupForArrayGroup(.cardioid, count: 6)
+        #expect(rack.hasExplicitPickups)
+        #expect(rack.pickups(count: 6) == [.cardioid, .cardioid, .cardioid, .lowFrequency, .cardioid, .cardioid])
+        #expect(rack.strip(forChannel: 3).gainDB == -4.0)
+        #expect(rack.strip(forChannel: 0).gainDB == 2.5)
+        #expect(rack.lowPassChannelMask == (1 << 3) && rack.arrayExcludedChannelMask == (1 << 3))
+
+        // Switching ch 1 from `.cardioid` -> `.lowFrequency` isolates it and resets its insert chain to Bypass.
+        rack.setPickup(.lowFrequency, forChannel: 1)
+        #expect(rack.pickup(forChannel: 1) == .lowFrequency)
+        #expect(rack.strip(forChannel: 1).gainDB == 0 && rack.strip(forChannel: 1).eq.isBypassed && rack.strip(forChannel: 1).compressor.isBypassed)
+        #expect(rack.lowPassChannelMask == ((1 << 3) | (1 << 1)))
+        #expect(rack.isolatedStripMask == ((1 << 3) | (1 << 1)))
+        #expect(rack.arrayExcludedChannelMask == ((1 << 3) | (1 << 1)))
+
+        // 3. Codable round-trip of `pickups` + legacy `lfeChannelMask`-only fallback + hardware fallback
+        let encoded = try JSONEncoder().encode(rack.captureState())
+        let freshRack = MicrophoneRack(sampleRate: 48_000)
+        freshRack.setPickups(surround.defaultPickups, explicit: false)
+        freshRack.applyState(try JSONDecoder().decode(MicrophoneState.self, from: encoded))
+        #expect(freshRack.hasExplicitPickups)
+        #expect(freshRack.pickups(count: 6) == [.cardioid, .lowFrequency, .cardioid, .lowFrequency, .cardioid, .cardioid])
+        #expect(freshRack.strip(forChannel: 3).gainDB == -4.0)
+
+        let legacyMaskOnly = MicrophoneState(lfeChannelMask: 1 << 2)
+        freshRack.applyState(legacyMaskOnly)
+        #expect(freshRack.hasExplicitPickups && freshRack.pickup(forChannel: 2) == .lowFrequency && freshRack.pickup(forChannel: 0) == .omni)
+
+        freshRack.applyState(nil)
+        #expect(!freshRack.hasExplicitPickups && freshRack.pickups(count: 6) == surround.defaultPickups)
+    }
+
     @Test func lfeExclusionFromArrayAxisAndCollectiveMoves() throws {
         let limits: [ClosedRange<Double>] = [-2.5...3.5, -2.5...3.5, 0.2...3.0]
 

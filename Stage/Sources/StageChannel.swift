@@ -4,6 +4,56 @@ import CoreAudioTypes
 import Foundation
 import simd
 
+/// Acoustic, spatial-group, and channel-strip routing mode of an individual Stage microphone channel.
+public enum MicrophonePickup: String, Codable, CaseIterable, Identifiable, Sendable {
+    case omni         = "Omni"
+    case cardioid     = "Cardioid"
+    case lowFrequency = "Low-Frequency"
+
+    public var id: String { rawValue }
+    public var title: String { rawValue }
+
+    /// Directional room-reflection weight (`0.0` = pressure/omni, `1.0` = cardioid).
+    public var polarCardioidWeight: Double {
+        switch self {
+        case .omni, .lowFrequency: return 0.0
+        case .cardioid:            return 1.0
+        }
+    }
+
+    /// Built-in low-pass cutoff [Hz] (`120.0` for `.lowFrequency`, `nil` for full-range).
+    public var lowPassCutoffHz: Double? {
+        switch self {
+        case .omni, .cardioid: return nil
+        case .lowFrequency:    return 120.0
+        }
+    }
+
+    /// Whether this pickup participates in `"All Mics"` array centroid, group move/rotate, and `"All Mics"` batch actions.
+    public var participatesInArrayGroup: Bool {
+        switch self {
+        case .omni, .cardioid: return true
+        case .lowFrequency:    return false
+        }
+    }
+
+    /// Whether this pickup joins `Link Processing` (`true`) or owns an isolated independent channel strip (`false`).
+    public var participatesInLinkedProcessing: Bool {
+        switch self {
+        case .omni, .cardioid: return true
+        case .lowFrequency:    return false
+        }
+    }
+
+    /// Whether switching a channel into this pickup mode resets its insert EQ & Compressor to `Bypass` by default.
+    public var defaultsInsertChainToBypass: Bool {
+        switch self {
+        case .omni, .cardioid: return false
+        case .lowFrequency:    return true
+        }
+    }
+}
+
 /// Semantic & spatial speaker descriptor resolved directly from CoreAudio `AVAudioFormat` / `AVAudioChannelLayout`.
 ///
 /// Unit `direction` uses Stage acoustic coordinates relative to the listener:
@@ -17,6 +67,10 @@ public struct StageChannel: Equatable, Sendable {
     public let menuTitle: String
     public let isLFE: Bool
     public let direction: SIMD3<Double>?
+
+    public var defaultPickup: MicrophonePickup {
+        isLFE ? .lowFrequency : .omni
+    }
 
     public init(
         index: Int,
@@ -300,6 +354,11 @@ extension Collection where Element == StageChannel {
     /// True when the host output format is a 3+ channel surround/spatial speaker layout rather than discrete buses.
     public var hasSurroundGeometry: Bool {
         count >= 3 && contains(where: { $0.isLFE || $0.direction != nil })
+    }
+
+    /// Default per-channel `MicrophonePickup` assignments inferred from the CoreAudio layout.
+    public var defaultPickups: [MicrophonePickup] {
+        map(\.defaultPickup)
     }
 
     /// Bitmask of channels tagged as `.1` LFE (`LFEScreen` / `LFE2`) by CoreAudio.

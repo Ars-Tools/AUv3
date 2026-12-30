@@ -61,9 +61,13 @@ public struct MicrophoneChannelView: View {
     /// Every channel is shown at once when processing is independent per microphone.
     var isStacked: Bool { count > 1 && !rack.linked }
 
-    private var nonLFEChannelCount: Int {
+    private func isIsolated(_ idx: Int) -> Bool {
+        !rack.pickup(forChannel: idx).participatesInLinkedProcessing
+    }
+
+    private var linkedParticipantCount: Int {
         var n = 0
-        for idx in 0..<count where !rack.isLFE(channel: idx) { n += 1 }
+        for idx in 0..<count where !isIsolated(idx) { n += 1 }
         return n
     }
 
@@ -80,7 +84,7 @@ public struct MicrophoneChannelView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .id(rack.linked)
-            .id(rack.lfeChannelMask)
+            .id(rack.isolatedStripMask)
             .id(revision)
         }
         .padding(16)
@@ -151,8 +155,8 @@ public struct MicrophoneChannelView: View {
 
     @ViewBuilder
     private func scopeControls(compactMenu: Bool, selected i: Int) -> some View {
-        let nMain = nonLFEChannelCount
-        let viewingLFE = rack.isLFE(channel: i)
+        let nMain = linkedParticipantCount
+        let viewingIsolated = isIsolated(i)
         HStack(spacing: 6) {
             TabButton(
                 title: "Link Processing",
@@ -162,7 +166,7 @@ public struct MicrophoneChannelView: View {
                 beginEdit()
                 rack.setLinked(!rack.linked, from: i)
             }
-            .help("Link gain, EQ and compression across non-LFE microphones (LFE channels stay independent)")
+            .help("Link gain, EQ and compression across full-range microphones (Low-Frequency channels stay independent)")
 
             if compactMenu {
                 Menu {
@@ -171,12 +175,12 @@ public struct MicrophoneChannelView: View {
                             beginEdit()
                             rack.setLinked(true, from: i)
                         }
-                        if rack.isLFE(channel: i),
-                           let firstMain = (0..<count).first(where: { !rack.isLFE(channel: $0) }) {
+                        if isIsolated(i),
+                           let firstMain = (0..<count).first(where: { !isIsolated($0) }) {
                             inspect(firstMain)
                         }
                     } label: {
-                        if rack.linked && !viewingLFE {
+                        if rack.linked && !viewingIsolated {
                             Label("Link Processing", systemImage: "checkmark")
                         } else {
                             Text("Link Processing")
@@ -184,8 +188,8 @@ public struct MicrophoneChannelView: View {
                     }
                     Divider()
                     ForEach(0..<count, id: \.self) { idx in
-                        let isChLFE = rack.isLFE(channel: idx)
-                        let isActive = (!rack.linked || isChLFE) && idx == i
+                        let chIsolated = isIsolated(idx)
+                        let isActive = (!rack.linked || chIsolated) && idx == i
                         Button {
                             selectChannel(idx)
                         } label: {
@@ -198,7 +202,7 @@ public struct MicrophoneChannelView: View {
                     }
                 } label: {
                     let menuText: String = {
-                        if rack.linked && !viewingLFE {
+                        if rack.linked && !viewingIsolated {
                             return nMain < count ? "Linked (\(nMain) Ch)" : "All (\(count) Ch)"
                         }
                         return micLabel(i)
@@ -207,19 +211,19 @@ public struct MicrophoneChannelView: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .help("Select an individual microphone channel or link non-LFE channels")
+                .help("Select an individual microphone channel or link full-range channels")
             } else {
                 ForEach(0..<count, id: \.self) { idx in
-                    let isChLFE = rack.isLFE(channel: idx)
+                    let chIsolated = isIsolated(idx)
                     TabButton(
                         title: micLabel(idx),
-                        isSelected: (!rack.linked || isChLFE) && idx == i,
+                        isSelected: (!rack.linked || chIsolated) && idx == i,
                         accent: channelColor(idx)
                     ) {
                         selectChannel(idx)
                     }
-                    .help(isChLFE
-                        ? "Inspect independent LFE channel \(mic(idx)) (120 Hz low-pass)"
+                    .help(chIsolated
+                        ? "Inspect independent \(rack.pickup(forChannel: idx).title.lowercased()) channel \(mic(idx))"
                         : "Edit \(mic(idx))")
                 }
             }
@@ -230,11 +234,11 @@ public struct MicrophoneChannelView: View {
         guard (0..<count).contains(idx) else { return }
         let current = min(count - 1, max(0, selected))
         if rack.linked {
-            if rack.isLFE(channel: idx) {
-                // LFE channels remain independent of Link Processing without unlinking main mics.
+            if isIsolated(idx) {
+                // Isolated channels (e.g. Low-Frequency) remain independent of Link Processing without unlinking main mics.
                 inspect(idx)
-            } else if rack.isLFE(channel: current) || nonLFEChannelCount < 2 {
-                // Return from an LFE channel to viewing the linked main mics (or single non-LFE mic) without unlinking.
+            } else if isIsolated(current) || linkedParticipantCount < 2 {
+                // Return from an isolated channel to viewing the linked main mics (or single main mic) without unlinking.
                 inspect(idx)
             } else {
                 beginEdit()
@@ -249,13 +253,13 @@ public struct MicrophoneChannelView: View {
     // MARK: Linked or single microphone
 
     private func single(selected i: Int) -> some View {
-        let viewingIndividual = !rack.linked || rack.isLFE(channel: i) || nonLFEChannelCount <= 1
+        let viewingIndividual = !rack.linked || isIsolated(i) || linkedParticipantCount <= 1
         let strip = rack.strip(forChannel: i)
-        let recordKey = (rack.linked && !rack.isLFE(channel: i)) ? MicrophoneState.linkedRecordKey : i
+        let recordKey = (rack.linked && !isIsolated(i)) ? MicrophoneState.linkedRecordKey : i
         let accent = scopeColor(i)
         return VStack(spacing: 12) {
             HStack(spacing: 12) {
-                // Name the channel when mono, viewing an independent LFE channel, or when <= 1 non-LFE mic exists.
+                // Name the channel when mono, viewing an isolated channel, or when <= 1 linked participant exists.
                 if count == 1 || viewingIndividual {
                     HStack(spacing: 6) {
                         Circle().fill(accent).frame(width: 8, height: 8)
@@ -403,7 +407,7 @@ public struct MicrophoneChannelView: View {
     }
 
     private func scopeColor(_ i: Int) -> Color {
-        (rack.linked && !rack.isLFE(channel: i) && nonLFEChannelCount > 1)
+        (rack.linked && !isIsolated(i) && linkedParticipantCount > 1)
             ? theme.surface.primaryAccent
             : channelColor(i)
     }
@@ -419,7 +423,7 @@ public struct MicrophoneChannelView: View {
 
     private func micLabel(_ i: Int) -> String {
         let base = mic(i)
-        if rack.isLFE(channel: i), !base.localizedCaseInsensitiveContains("LFE") {
+        if rack.pickup(forChannel: i) == .lowFrequency, !base.localizedCaseInsensitiveContains("LFE") {
             return "\(base) · LFE"
         }
         return base
