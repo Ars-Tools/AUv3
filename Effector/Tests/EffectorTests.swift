@@ -320,8 +320,8 @@ struct EffectorTests {
         #expect(kernel32.count == 2 && kernel32.workspaceByteCount == 64)
         let ws32 = kernel32.makeWorkspace()
 
-        var in32L = (0..<total).map { Float(0.20 * sin(2.0 * .pi * 1_000.0 * Double($0) / sr)) }
-        var in32R = in32L
+        let in32L = (0..<total).map { Float(0.20 * sin(2.0 * .pi * 1_000.0 * Double($0) / sr)) }
+        let in32R = in32L
         var out32L = [Float](repeating: 0, count: total)
         var out32R = [Float](repeating: 0, count: total)
 
@@ -364,7 +364,7 @@ struct EffectorTests {
         #expect(abs(20.0 * log10(Double(peak32) / 0.20) - 12.0) < 0.20)
 
         // Verify .bypassed passes input untouched and .reset clears biquad filter tail
-        var silentIn = [Float](repeating: 0, count: cap)
+        let silentIn = [Float](repeating: 0, count: cap)
         var resetOut = [Float](repeating: 0, count: cap)
         silentIn.withUnsafeBufferPointer { sinBuf in
             resetOut.withUnsafeMutableBufferPointer { routBuf in
@@ -447,7 +447,7 @@ struct EffectorTests {
         let wsB = voiceB.makeWorkspace()
 
         var imp = [Float](repeating: 0, count: 128); imp[0] = 1.0
-        var zero = [Float](repeating: 0, count: 128)
+        let zero = [Float](repeating: 0, count: 128)
         var outA = [Float](repeating: 0, count: 128)
         var outB = [Float](repeating: 0, count: 128)
         imp.withUnsafeBufferPointer { impB in

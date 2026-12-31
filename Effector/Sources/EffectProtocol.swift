@@ -4,7 +4,6 @@
 //
 
 @_exported import ASP
-import Accelerate
 import AudioToolbox
 import CoreAudio
 import CoreMedia
@@ -231,7 +230,7 @@ public extension DSP.Stream {
     func injecting<E: EffectProcessor>(
         _ makeEffector: @escaping @Sendable () -> E
     ) -> Inject.StatefulNe<Self> {
-        DSP.inject(self) { sampleRate, capacity, channelCount in
+        DSP.inject(self, makeKernelStage: { sampleRate, capacity, channelCount in
             let safeCh = max(1, channelCount)
             let safeCap = max(1, capacity)
             let fx = makeEffector()
@@ -242,72 +241,67 @@ public extension DSP.Stream {
             let sampleBytes = isFloat32 ? 0 : alignEffectorWorkspace64(safeCh * safeCap * MemoryLayout<Float>.stride)
             let totalWorkspace = ptrBytes + sampleBytes
 
-            return (
-                workspaceByteCount: totalWorkspace,
-                process: { ctx, out in
-                    if ctx.flags.contains(.reset) || ctx.flags.contains(.bypassed) {
-                        fx.reset()
-                        if ctx.flags.contains(.bypassed) { return }
+            let proc: @Sendable (RenderContext<Element>, PlanarMutableBuffer<Element>) -> Void = { ctx, out in
+                if ctx.flags.contains(.reset) || ctx.flags.contains(.bypassed) {
+                    fx.reset()
+                    if ctx.flags.contains(.bypassed) { return }
+                }
+                let totalFrames = min(ctx.frameCount, out.frameCount)
+                let chCount = min(channelCount, out.channelCount)
+                guard !fx.isBypassed, totalFrames > 0, chCount > 0, let ws = ctx.workspace else { return }
+
+                let ptrTable = ws.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+
+                if isFloat32 {
+                    var offset = 0
+                    while offset < totalFrames {
+                        let chunk = min(safeCap, totalFrames - offset)
+                        for ch in 0..<chCount {
+                            ptrTable[ch] = UnsafeMutableRawPointer(out.channelPointer(ch).advanced(by: offset))
+                                .assumingMemoryBound(to: Float.self)
+                        }
+                        fx.process(
+                            channels: UnsafeBufferPointer(start: ptrTable, count: chCount),
+                            frameCount: chunk
+                        )
+                        offset += chunk
                     }
-                    let totalFrames = min(ctx.frameCount, out.frameCount)
-                    let chCount = min(channelCount, out.channelCount)
-                    guard !fx.isBypassed, totalFrames > 0, chCount > 0, let ws = ctx.workspace else { return }
-
-                    let ptrTable = ws.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
-
-                    if isFloat32 {
-                        var offset = 0
-                        while offset < totalFrames {
-                            let chunk = min(safeCap, totalFrames - offset)
-                            for ch in 0..<chCount {
-                                ptrTable[ch] = UnsafeMutableRawPointer(out.channelPointer(ch).advanced(by: offset))
-                                    .assumingMemoryBound(to: Float.self)
-                            }
-                            fx.process(
-                                channels: UnsafeBufferPointer(start: ptrTable, count: chCount),
-                                frameCount: chunk
+                } else {
+                    let f32Base = ws.advanced(by: ptrBytes).assumingMemoryBound(to: Float32.self)
+                    var offset = 0
+                    while offset < totalFrames {
+                        let chunk = min(safeCap, totalFrames - offset)
+                        for ch in 0..<chCount {
+                            let dst32 = f32Base.advanced(by: ch * safeCap)
+                            ptrTable[ch] = dst32
+                            Element.Copy(
+                                x: UnsafePointer(out.channelPointer(ch).advanced(by: offset)),
+                                inc: 1,
+                                y: dst32,
+                                inc: 1,
+                                length: chunk
                             )
-                            offset += chunk
                         }
-                    } else {
-                        let f32Base = ws.advanced(by: ptrBytes).assumingMemoryBound(to: Float.self)
-                        var offset = 0
-                        while offset < totalFrames {
-                            let chunk = min(safeCap, totalFrames - offset)
-                            let vLen = vDSP_Length(chunk)
-                            for ch in 0..<chCount {
-                                let dst32 = f32Base.advanced(by: ch * safeCap)
-                                ptrTable[ch] = dst32
-                                if Element.self == Float64.self {
-                                    let src64 = UnsafeRawPointer(out.channelPointer(ch).advanced(by: offset))
-                                        .assumingMemoryBound(to: Double.self)
-                                    vDSP_vdpsp(src64, 1, dst32, 1, vLen)
-                                } else {
-                                    let src = out.channelPointer(ch).advanced(by: offset)
-                                    for i in 0..<chunk { dst32[i] = Float(src[i].float64Value) }
-                                }
-                            }
-                            fx.process(
-                                channels: UnsafeBufferPointer(start: ptrTable, count: chCount),
-                                frameCount: chunk
+                        fx.process(
+                            channels: UnsafeBufferPointer(start: ptrTable, count: chCount),
+                            frameCount: chunk
+                        )
+                        for ch in 0..<chCount {
+                            let src32 = f32Base.advanced(by: ch * safeCap)
+                            Element.Copy(
+                                x: UnsafePointer(src32),
+                                inc: 1,
+                                y: out.channelPointer(ch).advanced(by: offset),
+                                inc: 1,
+                                length: chunk
                             )
-                            for ch in 0..<chCount {
-                                let src32 = f32Base.advanced(by: ch * safeCap)
-                                if Element.self == Float64.self {
-                                    let dst64 = UnsafeMutableRawPointer(out.channelPointer(ch).advanced(by: offset))
-                                        .assumingMemoryBound(to: Double.self)
-                                    vDSP_vspdp(src32, 1, dst64, 1, vLen)
-                                } else {
-                                    let dst = out.channelPointer(ch).advanced(by: offset)
-                                    for i in 0..<chunk { dst[i] = Element(Double(src32[i])) }
-                                }
-                            }
-                            offset += chunk
                         }
+                        offset += chunk
                     }
                 }
-            )
-        }
+            }
+            return (workspaceByteCount: totalWorkspace, process: proc)
+        })
     }
 
     /// Inject an existing `EffectProcessor` instance into a `MUTE.DSP.Stream`.
