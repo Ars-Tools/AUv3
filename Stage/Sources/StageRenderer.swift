@@ -314,11 +314,14 @@ public final class StageRenderer {
     }
 
     private struct StageRoomUniforms {
-        var matrix: simd_float4x4
+        var invMatrix: simd_float4x4
         var roomMin: SIMD4<Float>
         var roomMax: SIMD4<Float>
         var stageCenter: SIMD4<Float>
-        var eye: SIMD4<Float>
+        var eyeAndFocusDist: SIMD4<Float>
+        var camRightAndLens: SIMD4<Float>
+        var camUpAndFwdZ: SIMD4<Float>
+        var camFwdXYAndPad: SIMD4<Float>
     }
 
     public let metal4: Metal4Context
@@ -515,31 +518,62 @@ public final class StageRenderer {
         let hasDepth = (pass.depthAttachment.texture != nil)
         let m = context.projection.matrix
 
-        // 1. Opaque inward-facing Room Shell FIRST (hardware HSR + backface culling of near walls).
+        // 1. Fullscreen Ray-Slab Room Shell at `ndcZ = 0.9998` FIRST (Apple TBDR HSR-culled behind opaque piano).
         if let rec = recording, rec.room.enabled {
             let c = SIMD3<Float>(rec.layout.center)
             let halfSpan = SIMD3<Float>(Float(rec.room.width) * 0.5, Float(rec.room.length) * 0.5, 0)
             let rMin = c - halfSpan
             let rMax = c + halfSpan + SIMD3<Float>(0, 0, Float(rec.room.height))
+            let invM = abs(m.determinant) > 1.0e-12 ? m.inverse : matrix_identity_float4x4
+
+            let rawFwd = SIMD3<Float>(m.columns.0.w, m.columns.1.w, m.columns.2.w)
+            let fwdLen = simd_length(rawFwd)
+            let isOrtho = fwdLen < 1.0e-4
+
+            let camFwd: SIMD3<Float>
+            let camRight: SIMD3<Float>
+            let camUp: SIMD3<Float>
+            let focusDist: Float
+            let lensRadius: Float
+
+            if isOrtho {
+                camFwd = SIMD3<Float>(0, 0, -1)
+                camRight = SIMD3<Float>(1, 0, 0)
+                camUp = SIMD3<Float>(0, 1, 0)
+                focusDist = 1.0
+                lensRadius = 0.0
+            } else {
+                camFwd = rawFwd / fwdLen
+                let upRef: SIMD3<Float> = abs(camFwd.z) > 0.99
+                    ? SIMD3<Float>(0, 1, 0)
+                    : SIMD3<Float>(0, 0, 1)
+                camRight = simd_normalize(simd_cross(camFwd, upRef))
+                camUp = simd_cross(camRight, camFwd)
+                let focusPoint = c + SIMD3<Float>(0, 0, Float(rec.plane))
+                focusDist = max(0.75, simd_dot(focusPoint - context.eye, camFwd))
+                lensRadius = 0.22
+            }
+
             let roomUniforms = StageRoomUniforms(
-                matrix: m,
+                invMatrix: invM,
                 roomMin: SIMD4<Float>(rMin.x, rMin.y, rMin.z, Float(rec.room.floor)),
                 roomMax: SIMD4<Float>(rMax.x, rMax.y, rMax.z, Float(rec.room.walls)),
                 stageCenter: SIMD4<Float>(c.x, c.y, c.z, Float(rec.room.ceiling)),
-                eye: SIMD4<Float>(context.eye.x, context.eye.y, context.eye.z, 1.0)
+                eyeAndFocusDist: SIMD4<Float>(context.eye.x, context.eye.y, context.eye.z, focusDist),
+                camRightAndLens: SIMD4<Float>(camRight.x, camRight.y, camRight.z, lensRadius),
+                camUpAndFwdZ: SIMD4<Float>(camUp.x, camUp.y, camUp.z, camFwd.z),
+                camFwdXYAndPad: SIMD4<Float>(camFwd.x, camFwd.y, 0, 0)
             )
             rawSlot.advanced(by: 256).storeBytes(of: roomUniforms, as: StageRoomUniforms.self)
 
             encoder.setDepthStencilState(hasDepth ? opaqueDepth : noDepth)
-            encoder.setFrontFacing(.counterClockwise)
-            encoder.setCullMode(.back)
+            encoder.setCullMode(.none)
             vertexTable.setAddress(gpuBase + 256, index: 0)
             fragmentTable.setAddress(gpuBase + 256, index: 0)
             encoder.setRenderPipelineState(roomPipeline)
             encoder.setArgumentTable(vertexTable, stages: .vertex)
             encoder.setArgumentTable(fragmentTable, stages: .fragment)
-            encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 36)
-            encoder.setCullMode(.none)
+            encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
         // 2. Host 3D instrument render pass.

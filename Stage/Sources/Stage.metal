@@ -1,20 +1,44 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// MARK: - Procedural Opaque Room Shell (Tonal Shading + Spotlight Spill + Dihedral Crease AO)
+// MARK: - Fullscreen Ray-Slab Room Shell with Physical Thin-Lens Vogel DoF
 
 struct StageRoomUniforms {
-    float4x4 matrix;
-    float4   roomMin;     // xyz = min corner, w = floorAbsorption
-    float4   roomMax;     // xyz = max corner, w = wallAbsorption
-    float4   stageCenter; // xyz = stage layout center, w = ceilingAbsorption
-    float4   eye;         // xyz = camera eye, w = 1.0
+    float4x4 invMatrix;
+    float4   roomMin;         // xyz = min corner, w = floorAbsorption
+    float4   roomMax;         // xyz = max corner, w = wallAbsorption
+    float4   stageCenter;     // xyz = stage layout center, w = ceilingAbsorption
+    float4   eyeAndFocusDist; // xyz = camera eye, w = focusDist
+    float4   camRightAndLens; // xyz = camRight, w = lensRadius (0 in orthographic Plan mode)
+    float4   camUpAndFwdZ;    // xyz = camUp, w = camFwd.z
+    float4   camFwdXYAndPad;  // xy = camFwd.xy, zw = 0
 };
 
 struct StageRoomOut {
     float4 position [[position]];
-    float3 worldPos;
-    uint   faceID [[flat]];
+    [[center_no_perspective]] float4 nearH;
+    [[center_no_perspective]] float4 farH;
+    [[center_no_perspective]] float2 uv;
+};
+
+// 16-tap golden-angle Vogel disk (x, y) with normalized cosine-bell apodization weights (z, sum == 1.0).
+constant float3 stageVogel16[16] = {
+    float3(+0.1767767f, +0.0000000f, 0.1586697f),
+    float3(-0.2257722f, +0.2068258f, 0.1373988f),
+    float3(+0.0345581f, -0.3937712f, 0.1183394f),
+    float3(+0.2845712f, +0.3711728f, 0.1013543f),
+    float3(-0.5222232f, -0.0923739f, 0.0863125f),
+    float3(+0.4946954f, -0.3146847f, 0.0730889f),
+    float3(-0.1654659f, +0.6155250f, 0.0615640f),
+    float3(-0.3155615f, -0.6075944f, 0.0516237f),
+    float3(+0.6846422f, +0.2500302f, 0.0431592f),
+    float3(-0.7122561f, +0.2940090f, 0.0360668f),
+    float3(+0.3433545f, -0.7337286f, 0.0302476f),
+    float3(+0.2537302f, +0.8089320f, 0.0256076f),
+    float3(-0.7647459f, -0.4431859f, 0.0220570f),
+    float3(+0.8971340f, -0.1972324f, 0.0195108f),
+    float3(-0.5475069f, +0.7787722f, 0.0178880f),
+    float3(-0.1264868f, -0.9760897f, 0.0171116f),
 };
 
 static inline float stageCrease(float dist, float radius, float strength) {
@@ -22,71 +46,17 @@ static inline float stageCrease(float dist, float radius, float strength) {
     return mix(1.0f - strength, 1.0f, s);
 }
 
-vertex StageRoomOut stageRoomVertex(
-    uint vid [[vertex_id]],
-    constant StageRoomUniforms &uni [[buffer(0)]]
-) {
-    uint face = min(5u, vid / 6u);
-    uint triVert = vid % 6u;
-    uint q = (triVert == 0u || triVert == 3u) ? 0u
-           : (triVert == 1u) ? 1u
-           : (triVert == 2u || triVert == 4u) ? 2u : 3u;
-
-    float x0 = uni.roomMin.x, y0 = uni.roomMin.y, z0 = uni.roomMin.z;
-    float x1 = uni.roomMax.x, y1 = uni.roomMax.y, z1 = uni.roomMax.z;
-
-    float3 p;
-    switch (face) {
-    case 0u: // Floor (z = z0, inward N = +Z)
-        p = (q == 0u) ? float3(x0, y0, z0)
-          : (q == 1u) ? float3(x1, y0, z0)
-          : (q == 2u) ? float3(x1, y1, z0)
-                      : float3(x0, y1, z0);
-        break;
-    case 1u: // Ceiling (z = z1, inward N = -Z)
-        p = (q == 0u) ? float3(x0, y1, z1)
-          : (q == 1u) ? float3(x1, y1, z1)
-          : (q == 2u) ? float3(x1, y0, z1)
-                      : float3(x0, y0, z1);
-        break;
-    case 2u: // Left Wall (x = x0, inward N = +X)
-        p = (q == 0u) ? float3(x0, y0, z0)
-          : (q == 1u) ? float3(x0, y1, z0)
-          : (q == 2u) ? float3(x0, y1, z1)
-                      : float3(x0, y0, z1);
-        break;
-    case 3u: // Right Wall (x = x1, inward N = -X)
-        p = (q == 0u) ? float3(x1, y1, z0)
-          : (q == 1u) ? float3(x1, y0, z0)
-          : (q == 2u) ? float3(x1, y0, z1)
-                      : float3(x1, y1, z1);
-        break;
-    case 4u: // Front Wall (y = y0, inward N = +Y)
-        p = (q == 0u) ? float3(x1, y0, z0)
-          : (q == 1u) ? float3(x0, y0, z0)
-          : (q == 2u) ? float3(x0, y0, z1)
-                      : float3(x1, y0, z1);
-        break;
-    default: // Back Wall (y = y1, inward N = -Y)
-        p = (q == 0u) ? float3(x0, y1, z0)
-          : (q == 1u) ? float3(x1, y1, z0)
-          : (q == 2u) ? float3(x1, y1, z1)
-                      : float3(x0, y1, z1);
-        break;
-    }
-
-    StageRoomOut out;
-    out.position = uni.matrix * float4(p, 1.0f);
-    out.worldPos = p;
-    out.faceID = face;
-    return out;
+static inline float3 stageBackdropColor(float2 uv) {
+    float3 botCol = float3(0.032f, 0.036f, 0.048f);
+    float3 topCol = float3(0.075f, 0.086f, 0.115f);
+    float3 bg = mix(botCol, topCol, smoothstep(0.0f, 1.0f, uv.y));
+    float2 dv = uv - float2(0.5f, 0.58f);
+    float vig = saturate(1.0f - 1.25f * length(dv));
+    bg += float3(0.035f, 0.028f, 0.018f) * (vig * vig * sqrt(vig));
+    return bg;
 }
 
-fragment half4 stageRoomFragment(
-    StageRoomOut in [[stage_in]],
-    constant StageRoomUniforms &uni [[buffer(0)]]
-) {
-    float3 p = in.worldPos;
+static inline float3 shadeRoomSurface(float3 p, uint faceID, constant StageRoomUniforms &uni) {
     float3 rMin = uni.roomMin.xyz;
     float3 rMax = uni.roomMax.xyz;
     float3 span = max(rMax - rMin, float3(0.5f));
@@ -94,9 +64,8 @@ fragment half4 stageRoomFragment(
 
     float2 dStage = p.xy - uni.stageCenter.xy;
     float rStage2 = dot(dStage, dStage);
-    float3 col;
 
-    if (in.faceID == 0u) {
+    if (faceID == 0u) {
         float floorAbs = saturate(uni.roomMin.w);
         float3 baseFloor = float3(0.086f, 0.088f, 0.105f) * (1.06f - 0.16f * floorAbs);
 
@@ -111,49 +80,173 @@ fragment half4 stageRoomFragment(
         float dx = min(p.x - rMin.x, rMax.x - p.x);
         float dy = min(p.y - rMin.y, rMax.y - p.y);
         float ao = stageCrease(dx, aoRadius, 0.34f) * stageCrease(dy, aoRadius, 0.34f);
-        col = (baseFloor * horizonAtten + spot) * ao;
-    } else if (in.faceID == 1u) {
+        return (baseFloor * horizonAtten + spot) * ao;
+    }
+
+    if (faceID == 1u) {
         float ceilAbs = saturate(uni.stageCenter.w);
         float3 ceilBase = float3(0.036f, 0.040f, 0.052f) * (1.05f - 0.15f * ceilAbs);
         float dx = min(p.x - rMin.x, rMax.x - p.x);
         float dy = min(p.y - rMin.y, rMax.y - p.y);
         float ao = stageCrease(dx, aoRadius, 0.30f) * stageCrease(dy, aoRadius, 0.30f);
-        col = ceilBase * ao;
-    } else {
-        float wallAbs = saturate(uni.roomMax.w);
-        float3 wallBase;
-        switch (in.faceID) {
-        case 2u: wallBase = float3(0.136f, 0.136f, 0.154f); break; // Left (+X inward)
-        case 3u: wallBase = float3(0.116f, 0.120f, 0.140f); break; // Right (-X inward)
-        case 4u: wallBase = float3(0.045f, 0.049f, 0.064f); break; // Front (+Y inward)
-        default: wallBase = float3(0.052f, 0.056f, 0.072f); break; // Back (-Y inward)
-        }
-        wallBase *= (1.05f - 0.16f * wallAbs);
-
-        float3 lampPos = float3(uni.stageCenter.xy, min(rMax.z - 0.25f, uni.stageCenter.z + 3.4f));
-        float3 dLamp = p - lampPos;
-        float spill = 1.0f / (1.0f + 0.065f * dot(dLamp, dLamp));
-        float3 wallSpill = float3(0.145f, 0.132f, 0.112f) * (spill * spill);
-
-        float hAboveFloor = max(0.0f, p.z - rMin.z);
-        float hFrac = saturate(hAboveFloor / max(1.5f, span.z));
-        float vGrad = mix(1.06f, 0.78f, smoothstep(0.05f, 0.85f, hFrac));
-        float3 bounce = float3(0.016f, 0.013f, 0.009f)
-                      * (1.0f / (1.0f + 1.8f * hAboveFloor))
-                      * (1.0f / (1.0f + 0.003f * rStage2));
-
-        float dSide = (in.faceID == 2u || in.faceID == 3u)
-            ? min(p.y - rMin.y, rMax.y - p.y)
-            : min(p.x - rMin.x, rMax.x - p.x);
-        float ao = stageCrease(hAboveFloor, aoRadius * 0.85f, 0.28f)
-                 * stageCrease(rMax.z - p.z, aoRadius, 0.26f)
-                 * stageCrease(dSide, aoRadius, 0.32f);
-
-        float wallDistAtten = mix(0.74f, 1.0f, 1.0f / (1.0f + 0.0012f * rStage2));
-        col = (wallBase * (vGrad * wallDistAtten) + wallSpill + bounce) * ao;
+        return ceilBase * ao;
     }
 
-    return half4(half3(saturate(col)), 1.0h);
+    float wallAbs = saturate(uni.roomMax.w);
+    float3 wallBase;
+    switch (faceID) {
+    case 2u: wallBase = float3(0.136f, 0.136f, 0.154f); break; // Left (+X inward)
+    case 3u: wallBase = float3(0.116f, 0.120f, 0.140f); break; // Right (-X inward)
+    case 4u: wallBase = float3(0.045f, 0.049f, 0.064f); break; // Front (+Y inward)
+    default: wallBase = float3(0.052f, 0.056f, 0.072f); break; // Back (-Y inward)
+    }
+    wallBase *= (1.05f - 0.16f * wallAbs);
+
+    float3 lampPos = float3(uni.stageCenter.xy, min(rMax.z - 0.25f, uni.stageCenter.z + 3.4f));
+    float3 dLamp = p - lampPos;
+    float spill = 1.0f / (1.0f + 0.065f * dot(dLamp, dLamp));
+    float3 wallSpill = float3(0.145f, 0.132f, 0.112f) * (spill * spill);
+
+    float hAboveFloor = max(0.0f, p.z - rMin.z);
+    float hFrac = saturate(hAboveFloor / max(1.5f, span.z));
+    float vGrad = mix(1.06f, 0.78f, smoothstep(0.05f, 0.85f, hFrac));
+    float3 bounce = float3(0.016f, 0.013f, 0.009f)
+                  * (1.0f / (1.0f + 1.8f * hAboveFloor))
+                  * (1.0f / (1.0f + 0.003f * rStage2));
+
+    float dSide = (faceID == 2u || faceID == 3u)
+        ? min(p.y - rMin.y, rMax.y - p.y)
+        : min(p.x - rMin.x, rMax.x - p.x);
+    float ao = stageCrease(hAboveFloor, aoRadius * 0.85f, 0.28f)
+             * stageCrease(rMax.z - p.z, aoRadius, 0.26f)
+             * stageCrease(dSide, aoRadius, 0.32f);
+
+    float wallDistAtten = mix(0.74f, 1.0f, 1.0f / (1.0f + 0.0012f * rStage2));
+    return (wallBase * (vGrad * wallDistAtten) + wallSpill + bounce) * ao;
+}
+
+static inline float3 shadeRoomRay(
+    float3 O,
+    float3 D,
+    float2 uv,
+    constant StageRoomUniforms &uni,
+    thread bool &hitOut,
+    thread float3 &pHitOut
+) {
+    float3 safeD = select(D, copysign(float3(1.0e-7f), D), abs(D) < 1.0e-7f);
+    float3 invD = 1.0f / safeD;
+    float3 t0 = (uni.roomMin.xyz - O) * invD;
+    float3 t1 = (uni.roomMax.xyz - O) * invD;
+    float3 tNear = min(t0, t1);
+    float3 tFar  = max(t0, t1);
+    float tIn  = max(0.0f, max(tNear.x, max(tNear.y, tNear.z)));
+    float tOut = min(tFar.x, min(tFar.y, tFar.z));
+
+    if (tOut <= 0.0f || tIn > tOut) {
+        hitOut = false;
+        pHitOut = O;
+        return stageBackdropColor(uv);
+    }
+
+    hitOut = true;
+    float3 p = O + tOut * D;
+    pHitOut = p;
+
+    uint faceID;
+    if (tOut == tFar.z) {
+        faceID = (D.z < 0.0f) ? 0u : 1u;
+    } else if (tOut == tFar.x) {
+        faceID = (D.x < 0.0f) ? 2u : 3u;
+    } else {
+        faceID = (D.y < 0.0f) ? 4u : 5u;
+    }
+    return shadeRoomSurface(p, faceID, uni);
+}
+
+vertex StageRoomOut stageRoomVertex(
+    uint vid [[vertex_id]],
+    constant StageRoomUniforms &uni [[buffer(0)]]
+) {
+    float2 ndc = (vid == 0u) ? float2(-1.0f, -1.0f)
+               : (vid == 1u) ? float2( 3.0f, -1.0f)
+                             : float2(-1.0f,  3.0f);
+    StageRoomOut out;
+    out.position = float4(ndc, 0.9998f, 1.0f);
+    out.nearH = uni.invMatrix * float4(ndc, 0.0f, 1.0f);
+    out.farH  = uni.invMatrix * float4(ndc, 1.0f, 1.0f);
+    out.uv    = 0.5f * (ndc + 1.0f);
+    return out;
+}
+
+fragment half4 stageRoomFragment(
+    StageRoomOut in [[stage_in]],
+    constant StageRoomUniforms &uni [[buffer(0)]]
+) {
+    float nw = select(in.nearH.w, copysign(1.0e-7f, in.nearH.w), abs(in.nearH.w) < 1.0e-7f);
+    float fw = select(in.farH.w,  copysign(1.0e-7f, in.farH.w),  abs(in.farH.w)  < 1.0e-7f);
+    float3 pNear = in.nearH.xyz / nw;
+    float3 pFar  = in.farH.xyz  / fw;
+    float3 centerDir = normalize(pFar - pNear);
+
+    float lensRadius = uni.camRightAndLens.w;
+    bool isPersp = (lensRadius > 1.0e-4f);
+    float3 eye = uni.eyeAndFocusDist.xyz;
+    float3 centerOrigin = isPersp ? eye : pNear;
+
+    bool centerHit = false;
+    float3 pHit = centerOrigin;
+    float3 centerCol = shadeRoomRay(centerOrigin, centerDir, in.uv, uni, centerHit, pHit);
+
+    if (!isPersp) {
+        return half4(half3(saturate(centerCol)), 1.0h);
+    }
+
+    if (!centerHit) {
+        // Fast skip for backdrop pixels well outside the cutaway room's CoC skirt.
+        float3 safeC = select(centerDir, copysign(float3(1.0e-7f), centerDir), abs(centerDir) < 1.0e-7f);
+        float3 invC = 1.0f / safeC;
+        float3 e0 = ((uni.roomMin.xyz - 1.5f) - eye) * invC;
+        float3 e1 = ((uni.roomMax.xyz + 1.5f) - eye) * invC;
+        float3 eNear = min(e0, e1);
+        float3 eFar  = max(e0, e1);
+        float eIn  = max(0.0f, max(eNear.x, max(eNear.y, eNear.z)));
+        float eOut = min(eFar.x, min(eFar.y, eFar.z));
+        if (eOut <= 0.0f || eIn > eOut) {
+            return half4(half3(saturate(centerCol)), 1.0h);
+        }
+    }
+
+    float3 camFwd = float3(uni.camFwdXYAndPad.xy, uni.camUpAndFwdZ.w);
+    float focusDist = uni.eyeAndFocusDist.w;
+    float zFwd = centerHit ? dot(pHit - eye, camFwd) : (dot(uni.stageCenter.xyz - eye, camFwd) + 3.0f);
+    float rawDelta = abs(zFwd - focusDist);
+    if (rawDelta <= 0.38f) {
+        return half4(half3(saturate(centerCol)), 1.0h);
+    }
+
+    float fwdProj = max(0.15f, dot(centerDir, camFwd));
+    float3 focalPoint = eye + (focusDist / fwdProj) * centerDir;
+    float aperture = min(0.32f, lensRadius * smoothstep(0.38f, 1.10f, rawDelta));
+
+    float ign = fract(52.9829189f * fract(dot(in.position.xy, float2(0.06711056f, 0.00583715f))));
+    float phi0 = ign * 6.2831853f;
+    float cos0 = cos(phi0);
+    float sin0 = sin(phi0);
+    float3 rightSpan = uni.camRightAndLens.xyz * aperture;
+    float3 upSpan    = uni.camUpAndFwdZ.xyz * aperture;
+
+    float3 acc = float3(0.0f);
+    for (uint k = 0u; k < 16u; ++k) {
+        float3 tap = stageVogel16[k];
+        float rx = tap.x * cos0 - tap.y * sin0;
+        float ry = tap.x * sin0 + tap.y * cos0;
+        float3 ok = eye + rightSpan * rx + upSpan * ry;
+        bool dummyHit = false;
+        float3 dummyP = ok;
+        acc += tap.z * shadeRoomRay(ok, focalPoint - ok, in.uv, uni, dummyHit, dummyP);
+    }
+
+    return half4(half3(saturate(acc)), 1.0h);
 }
 
 // MARK: - Crisp Anti-Aliased Screen-Space Ribbon for Microphones & Plane Spokes
