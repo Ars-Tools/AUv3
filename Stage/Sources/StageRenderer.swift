@@ -305,23 +305,32 @@ public struct RecordingGeometry: Equatable, Sendable {
 
 /// Metal 4 stage pass renderer sharing the host's projection, MSAA, residency set, and depth attachment.
 public final class StageRenderer {
-    private static let uniformSlotStride = 512
-    private static let roomSubdivisions = 8
+    private static let uniformSlotStride = 512 // +0: StageLineUniforms (256B aligned), +256: StageRoomUniforms (256B aligned)
 
     private struct StageLineUniforms {
         var matrix: simd_float4x4
-        var eyeAndFocusDist: SIMD4<Float>
-        var focusCenterAndOrtho: SIMD4<Float>
-        var viewportAndCounts: SIMD4<Float>
+        var viewportAndStart: SIMD4<Float>
         var tint: SIMD4<Float>
     }
 
+    private struct StageRoomUniforms {
+        var matrix: simd_float4x4
+        var roomMin: SIMD4<Float>
+        var roomMax: SIMD4<Float>
+        var stageCenter: SIMD4<Float>
+        var eye: SIMD4<Float>
+    }
+
     public let metal4: Metal4Context
+    private let roomPipeline: any MTLRenderPipelineState
     private let pipeline: any MTLRenderPipelineState
     private let gizmoPipeline: any MTLRenderPipelineState
+    private let opaqueDepth: any MTLDepthStencilState
     private let depth: any MTLDepthStencilState
+    private let noDepth: any MTLDepthStencilState
     private let uniformBuffer: any MTLBuffer
     private let vertexTable: any MTL4ArgumentTable
+    private let fragmentTable: any MTL4ArgumentTable
     private var vertices: (any MTLBuffer)?
     private var vertexCount = 0
     private var roomSegmentCount = 0
@@ -413,15 +422,33 @@ public final class StageRenderer {
         color: MTLPixelFormat = .bgra8Unorm,
         compiler: (any MTL4Compiler)? = nil
     ) {
-        let state = MTLDepthStencilDescriptor()
-        state.depthCompareFunction = .lessEqual
-        state.isDepthWriteEnabled = false
+        let overlayState = MTLDepthStencilDescriptor()
+        overlayState.depthCompareFunction = .lessEqual
+        overlayState.isDepthWriteEnabled = false
+
+        let opaqueState = MTLDepthStencilDescriptor()
+        opaqueState.depthCompareFunction = .lessEqual
+        opaqueState.isDepthWriteEnabled = true
+
+        let disabledState = MTLDepthStencilDescriptor()
+        disabledState.depthCompareFunction = .always
+        disabledState.isDepthWriteEnabled = false
 
         guard let built = Self.withScopedCompiler(context: context, provided: compiler, { comp -> (
+            room: any MTLRenderPipelineState,
             line: any MTLRenderPipelineState,
             gizmo: any MTLRenderPipelineState
         )? in
             guard let library = Self.loadPackageLibrary(context: context, bundle: .module),
+                  let roomPSO = context.makeRenderPipeline(
+                      library: library,
+                      vertex: "stageRoomVertex",
+                      fragment: "stageRoomFragment",
+                      pixelFormat: color,
+                      sampleCount: sampleCount,
+                      alphaBlend: false,
+                      compiler: comp
+                  ),
                   let linePSO = context.makeRenderPipeline(
                       library: library,
                       vertex: "stageRibbonVertex",
@@ -442,24 +469,31 @@ public final class StageRenderer {
                   ) else {
                 return nil
             }
-            return (linePSO, gizmoPSO)
+            return (roomPSO, linePSO, gizmoPSO)
         }),
-              let depth = context.device.makeDepthStencilState(descriptor: state),
+              let opaqueDepth = context.device.makeDepthStencilState(descriptor: opaqueState),
+              let depth = context.device.makeDepthStencilState(descriptor: overlayState),
+              let noDepth = context.device.makeDepthStencilState(descriptor: disabledState),
               let uBuf = context.device.makeBuffer(
                   length: Self.uniformSlotStride * context.slotCount,
                   options: .storageModeShared
               ),
-              let vTable = context.makeArgumentTable(maxBufferCount: 2) else {
+              let vTable = context.makeArgumentTable(maxBufferCount: 2),
+              let fTable = context.makeArgumentTable(maxBufferCount: 1) else {
             return nil
         }
 
         context.addResident(uBuf)
         self.metal4 = context
+        self.roomPipeline = built.room
         self.pipeline = built.line
         self.gizmoPipeline = built.gizmo
+        self.opaqueDepth = opaqueDepth
         self.depth = depth
+        self.noDepth = noDepth
         self.uniformBuffer = uBuf
         self.vertexTable = vTable
+        self.fragmentTable = fTable
     }
 
     @discardableResult
@@ -475,40 +509,64 @@ public final class StageRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         defer { encoder.endEncoding() }
 
+        let slotOffset = (slot % metal4.slotCount) * Self.uniformSlotStride
+        let rawSlot = uniformBuffer.contents().advanced(by: slotOffset)
+        let gpuBase = uniformBuffer.gpuAddress + UInt64(slotOffset)
+        let hasDepth = (pass.depthAttachment.texture != nil)
+        let m = context.projection.matrix
+
+        // 1. Opaque inward-facing Room Shell FIRST (hardware HSR + backface culling of near walls).
+        if let rec = recording, rec.room.enabled {
+            let c = SIMD3<Float>(rec.layout.center)
+            let halfSpan = SIMD3<Float>(Float(rec.room.width) * 0.5, Float(rec.room.length) * 0.5, 0)
+            let rMin = c - halfSpan
+            let rMax = c + halfSpan + SIMD3<Float>(0, 0, Float(rec.room.height))
+            let roomUniforms = StageRoomUniforms(
+                matrix: m,
+                roomMin: SIMD4<Float>(rMin.x, rMin.y, rMin.z, Float(rec.room.floor)),
+                roomMax: SIMD4<Float>(rMax.x, rMax.y, rMax.z, Float(rec.room.walls)),
+                stageCenter: SIMD4<Float>(c.x, c.y, c.z, Float(rec.room.ceiling)),
+                eye: SIMD4<Float>(context.eye.x, context.eye.y, context.eye.z, 1.0)
+            )
+            rawSlot.advanced(by: 256).storeBytes(of: roomUniforms, as: StageRoomUniforms.self)
+
+            encoder.setDepthStencilState(hasDepth ? opaqueDepth : noDepth)
+            encoder.setFrontFacing(.counterClockwise)
+            encoder.setCullMode(.back)
+            vertexTable.setAddress(gpuBase + 256, index: 0)
+            fragmentTable.setAddress(gpuBase + 256, index: 0)
+            encoder.setRenderPipelineState(roomPipeline)
+            encoder.setArgumentTable(vertexTable, stages: .vertex)
+            encoder.setArgumentTable(fragmentTable, stages: .fragment)
+            encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 36)
+            encoder.setCullMode(.none)
+        }
+
+        // 2. Host 3D instrument render pass.
         instrument.encodeInstrument(into: encoder, snapshot: snapshot, slot: slot, context: context)
         guard let geometry = recording else { return true }
 
-        let m = context.projection.matrix
-        let focusCenter = SIMD3<Float>(geometry.layout.center) + SIMD3<Float>(0, 0, Float(geometry.plane))
-        let focusDist = simd_length(focusCenter - context.eye)
-        let isOrtho = simd_length(SIMD3<Float>(m.columns.0.w, m.columns.1.w, m.columns.2.w)) < 1.0e-4
-
+        // 3. Crisp anti-aliased Microphone / Plane-Spoke ribbons (skipping the 12 Room wireframe segments) + 3D Array Gizmo.
         let totalSegments = vertexCount / 2
-        let clampedRoomSegs = min(roomSegmentCount, totalSegments)
-        let otherSegments = max(0, totalSegments - clampedRoomSegs)
-        let instanceCount = clampedRoomSegs * Self.roomSubdivisions + otherSegments
+        let startSegment = min(roomSegmentCount, totalSegments)
+        let micSegmentCount = max(0, totalSegments - startSegment)
 
-        let uniforms = StageLineUniforms(
+        let lineUniforms = StageLineUniforms(
             matrix: m,
-            eyeAndFocusDist: SIMD4<Float>(context.eye.x, context.eye.y, context.eye.z, focusDist),
-            focusCenterAndOrtho: SIMD4<Float>(focusCenter.x, focusCenter.y, focusCenter.z, isOrtho ? 1.0 : 0.0),
-            viewportAndCounts: SIMD4<Float>(
+            viewportAndStart: SIMD4<Float>(
                 Float(max(1.0, context.projection.size.width)),
                 Float(max(1.0, context.projection.size.height)),
-                Float(clampedRoomSegs),
-                Float(Self.roomSubdivisions)
+                Float(startSegment),
+                0
             ),
             tint: geometry.tint
         )
+        rawSlot.storeBytes(of: lineUniforms, as: StageLineUniforms.self)
 
-        let slotOffset = (slot % metal4.slotCount) * Self.uniformSlotStride
-        uniformBuffer.contents().advanced(by: slotOffset).storeBytes(of: uniforms, as: StageLineUniforms.self)
-
-        let gpuBase = uniformBuffer.gpuAddress + UInt64(slotOffset)
-        encoder.setDepthStencilState(depth)
+        encoder.setDepthStencilState(hasDepth ? depth : noDepth)
         encoder.setCullMode(.none)
 
-        if let vertices, instanceCount > 0 {
+        if let vertices, micSegmentCount > 0 {
             vertexTable.setAddress(vertices.gpuAddress, index: 0)
             vertexTable.setAddress(gpuBase, index: 1)
             encoder.setRenderPipelineState(pipeline)
@@ -517,7 +575,7 @@ public final class StageRenderer {
                 primitiveType: .triangle,
                 vertexStart: 0,
                 vertexCount: 6,
-                instanceCount: instanceCount
+                instanceCount: micSegmentCount
             )
         }
 
