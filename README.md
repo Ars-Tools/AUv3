@@ -10,7 +10,7 @@ All biquad sections use `MUTE.FSP.Model.Biquad`. Both EQs use `MUTE.KSP` for fil
 
 | SwiftPM Product | `import` Module | Path | Contents |
 | :--- | :--- | :--- | :--- |
-| **`AUv3.Effector`** | `import Effector` | `Effector/Sources` | `EffectProcessor` (`1..N` channel real-time injection, `AudioBufferList` & `MUTE.DSP.Stream` adapters), MIDI-agnostic `ParameterDescriptor` / external `Publisher` source assignment / `AUParameterGroup` builder, `MultiChannelBiquadEngine` (`MUTE.FSP.Model.Biquad` + `vDSP_biquadmD`), `BiquadResponse`, `EffectChain`, `EffectHeaderBar` |
+| **`AUv3.Effector`** | `import Effector` | `Effector/Sources` | `EffectProcessor` (`1..N` channel real-time injection, `AudioBufferList` & `MUTE.DSP.Stream` adapters), MIDI-agnostic `ParameterDescriptor` / external `MUCE.Signal` source assignment / `AUParameterGroup` builder, `MultiChannelBiquadEngine` (`MUTE.FSP.Model.Biquad` + `vDSP_biquadmD`), `BiquadResponse`, `EffectChain`, `EffectHeaderBar` |
 | **`AUv3.EQ`** | `import EQ` | `EQ/Sources` | `ParametricEQ` + `ParametricEQView` (interactive `BodePlotView` + 5-band HPF/LSF/PEQ/HSF/LPF/Notch), `GraphicEQ` + `GraphicEQView` (10-band ISO octave EQ) |
 | **`AUv3.Dynamics`** | `import Dynamics` | `Dynamics/Sources` | `Compressor` + `CompressorView` (soft-knee feed-forward bus compressor with `vDSP_biquadmD` sidechain HPF & live Gain Reduction meter) |
 | **`AUv3.Modulation`** | `import Modulation` | `Modulation/Sources` | `Chorus` + `ChorusView` (cubic-interpolated quadrature chorus + warmth LPF), `Flanger` + `FlangerView` (bipolar regen comb flanger), `Phaser` + `PhaserView` (2/4/6/8-stage `Model.Biquad.APF` + `vDSP_biquadmD` all-pass phaser) |

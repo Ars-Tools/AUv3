@@ -130,6 +130,7 @@ let package = Package(
                 "Effector", "EQ", "Dynamics", "Modulation", "Space",
                 .product(name: "MUCE.Signal", package: "muce"),
                 .product(name: "MUTE.ASP", package: "mute"),
+                .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUIE.Controls", package: "muie"),
                 .product(name: "MUIE.Style", package: "muie"),
             ],

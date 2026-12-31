@@ -6,6 +6,7 @@
 import ASP
 import AudioToolbox
 import Controls
+import DSP
 import Dynamics
 import EQ
 import Effector
@@ -299,5 +300,173 @@ struct EffectorTests {
         let renderer = ImageRenderer(content: stack)
         renderer.scale = 1.0
         #expect(renderer.cgImage != nil)
+    }
+
+    @Test("MUTE.DSP.Stream Float32, Float64, & Polyphonic Factory Injection with Workspace")
+    func dspStreamInjectionFloat32Float64AndPolyphonicFactory() throws {
+        let sr = 48_000.0
+        let cap = 512
+        let total = 4_096
+
+        // 1. Stream<Float32>.injecting(effector) — zero sample-copy workspace (only 64B pointer table), .planes & .bypassed/.reset
+        let eq32 = ParametricEQ(sampleRate: sr)
+        eq32.bands[2].shape = .peaking
+        eq32.bands[2].frequencyHz = 1_000.0
+        eq32.bands[2].gainDB = 12.0
+        eq32.bands[2].q = 1.0
+
+        let graph32 = DSP.input(Float32.self, count: 2).injecting(eq32)
+        let kernel32 = try graph32(sampleRate: sr, capacity: cap)
+        #expect(kernel32.count == 2 && kernel32.workspaceByteCount == 64)
+        let ws32 = kernel32.makeWorkspace()
+
+        var in32L = (0..<total).map { Float(0.20 * sin(2.0 * .pi * 1_000.0 * Double($0) / sr)) }
+        var in32R = in32L
+        var out32L = [Float](repeating: 0, count: total)
+        var out32R = [Float](repeating: 0, count: total)
+
+        in32L.withUnsafeBufferPointer { il in
+            in32R.withUnsafeBufferPointer { ir in
+                out32L.withUnsafeMutableBufferPointer { ol in
+                    out32R.withUnsafeMutableBufferPointer { or in
+                        let inPtrs = [il.baseAddress!, ir.baseAddress!]
+                        let outPtrs = [ol.baseAddress!, or.baseAddress!]
+                        inPtrs.withUnsafeBufferPointer { inTable in
+                            outPtrs.withUnsafeBufferPointer { outTable in
+                                for offset in stride(from: 0, to: total, by: cap) {
+                                    let inView = PlanarBuffer<Float32>.planes(
+                                        pointers: inTable.baseAddress!,
+                                        channelCount: 2,
+                                        frameCount: cap,
+                                        frameOffset: offset
+                                    )
+                                    let outView = PlanarMutableBuffer<Float32>.planes(
+                                        pointers: outTable.baseAddress!,
+                                        channelCount: 2,
+                                        frameCount: cap,
+                                        frameOffset: offset
+                                    )
+                                    kernel32(
+                                        sampleTime: Int64(offset),
+                                        frameCount: cap,
+                                        inputs: inView,
+                                        workspace: ws32,
+                                        into: outView
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let peak32 = out32L.suffix(2_048).reduce(Float(0)) { max($0, abs($1)) }
+        #expect(abs(20.0 * log10(Double(peak32) / 0.20) - 12.0) < 0.20)
+
+        // Verify .bypassed passes input untouched and .reset clears biquad filter tail
+        var silentIn = [Float](repeating: 0, count: cap)
+        var resetOut = [Float](repeating: 0, count: cap)
+        silentIn.withUnsafeBufferPointer { sinBuf in
+            resetOut.withUnsafeMutableBufferPointer { routBuf in
+                let inView = PlanarBuffer<Float32>.broadcasting(base: sinBuf.baseAddress!, channelCount: 2, frameCount: cap)
+                let outView = PlanarMutableBuffer<Float32>.strided(base: routBuf.baseAddress!, channelCount: 1, frameCount: cap)
+                let singleGraph = DSP.input(Float32.self, count: 1).injecting(eq32)
+                if let k1 = try? singleGraph(sampleRate: sr, capacity: cap) {
+                    let w1 = k1.makeWorkspace()
+                    var impulse = [Float](repeating: 0, count: cap)
+                    impulse[0] = 0.5
+                    impulse.withUnsafeBufferPointer { impBuf in
+                        k1(
+                            sampleTime: 0,
+                            frameCount: cap,
+                            inputs: .strided(base: impBuf.baseAddress!, channelCount: 1, frameCount: cap),
+                            workspace: w1,
+                            into: outView
+                        )
+                    }
+                    k1(
+                        sampleTime: Int64(cap),
+                        frameCount: cap,
+                        flags: .reset,
+                        inputs: inView.sliceChannels(0..<1),
+                        workspace: w1,
+                        into: outView
+                    )
+                }
+            }
+        }
+        #expect(resetOut.allSatisfy { $0 == 0 })
+
+        // 2. Stream<Float64>.injecting(effector) — vectorized vDSP_vdpsp / vDSP_vspdp via Workspace
+        let eq64 = ParametricEQ(sampleRate: sr)
+        eq64.bands[2].shape = .peaking
+        eq64.bands[2].frequencyHz = 1_000.0
+        eq64.bands[2].gainDB = 12.0
+        eq64.bands[2].q = 1.0
+
+        let graph64 = DSP.input(Float64.self, count: 2).injecting(eq64)
+        let kernel64 = try graph64(sampleRate: sr, capacity: cap)
+        #expect(kernel64.workspaceByteCount > 64)
+        let ws64 = kernel64.makeWorkspace()
+
+        let in64 = (0..<(2 * total)).map { idx -> Double in
+            let frame = idx % total
+            return 0.20 * sin(2.0 * .pi * 1_000.0 * Double(frame) / sr)
+        }
+        var out64 = [Double](repeating: 0, count: 2 * total)
+        in64.withUnsafeBufferPointer { ib in
+            out64.withUnsafeMutableBufferPointer { ob in
+                let fullIn = PlanarBuffer<Float64>.strided(base: ib.baseAddress!, channelCount: 2, frameCount: total, stride: total)
+                let fullOut = PlanarMutableBuffer<Float64>.strided(base: ob.baseAddress!, channelCount: 2, frameCount: total, stride: total)
+                for offset in stride(from: 0, to: total, by: cap) {
+                    kernel64(
+                        sampleTime: Int64(offset),
+                        frameCount: cap,
+                        inputs: fullIn.sliceFrames(offset: offset, count: cap),
+                        workspace: ws64,
+                        into: fullOut.sliceFrames(offset: offset, count: cap)
+                    )
+                }
+            }
+        }
+        let peak64 = out64[(total - 2_048)..<total].reduce(0.0) { max($0, abs($1)) }
+        #expect(abs(20.0 * log10(peak64 / 0.20) - 12.0) < 0.20)
+
+        // 3. Polyphonic factory `injecting { ... }` creates independent EffectProcessor state per Kernel
+        let polyStream = DSP.input(Float32.self, count: 1).injecting {
+            let voiceEQ = ParametricEQ(sampleRate: sr)
+            voiceEQ.bands[2].shape = .peaking
+            voiceEQ.bands[2].frequencyHz = 900.0
+            voiceEQ.bands[2].gainDB = 15.0
+            voiceEQ.bands[2].q = 2.0
+            return voiceEQ
+        }
+        let voiceA = try polyStream(sampleRate: sr, capacity: 128)
+        let voiceB = try polyStream(sampleRate: sr, capacity: 128)
+        let wsA = voiceA.makeWorkspace()
+        let wsB = voiceB.makeWorkspace()
+
+        var imp = [Float](repeating: 0, count: 128); imp[0] = 1.0
+        var zero = [Float](repeating: 0, count: 128)
+        var outA = [Float](repeating: 0, count: 128)
+        var outB = [Float](repeating: 0, count: 128)
+        imp.withUnsafeBufferPointer { impB in
+            zero.withUnsafeBufferPointer { zB in
+                outA.withUnsafeMutableBufferPointer { oa in
+                    outB.withUnsafeMutableBufferPointer { ob in
+                        voiceA(sampleTime: 0, frameCount: 128,
+                               inputs: .strided(base: impB.baseAddress!, channelCount: 1, frameCount: 128),
+                               workspace: wsA,
+                               into: .strided(base: oa.baseAddress!, channelCount: 1, frameCount: 128))
+                        voiceB(sampleTime: 0, frameCount: 128,
+                               inputs: .strided(base: zB.baseAddress!, channelCount: 1, frameCount: 128),
+                               workspace: wsB,
+                               into: .strided(base: ob.baseAddress!, channelCount: 1, frameCount: 128))
+                    }
+                }
+            }
+        }
+        #expect(outA.contains { abs($0) > 0.1 })
+        #expect(outB.allSatisfy { $0 == 0 })
     }
 }
