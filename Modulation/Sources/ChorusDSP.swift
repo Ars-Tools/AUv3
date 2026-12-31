@@ -1,25 +1,17 @@
 //
 //  ChorusDSP.swift
-//  AUv3.Modulation — Multi-Channel Quadrature Chorus with `MUTE.FSP` + `vDSP_biquadmD` Warmth LPF
+//  AUv3.Modulation — Multi-Channel Quadrature Chorus (`MUTE.FSP` + `MUCE.Auxiliary` + C11 Cubic Kernel)
 //
 
-import Accelerate
 import AudioToolbox
+import Auxiliary
 import Effector
+import EffectorKernels
 import FSP
 import Foundation
 import Observation
 import Style
 import Synchronization
-
-private struct ChorusSnapshot: Sendable {
-    var rateHz: Double = 0.65
-    var depthMs: Double = 4.2
-    var centerDelayMs: Double = 14.0
-    var feedback: Float = 0.15
-    var stereoSpreadRad: Double = .pi * 0.5
-    var mix: Float = 0.35
-}
 
 @Observable
 public final class Chorus: EffectProcessor, @unchecked Sendable {
@@ -27,29 +19,32 @@ public final class Chorus: EffectProcessor, @unchecked Sendable {
     public let effectName = "Ensemble Chorus"
 
     public var isBypassed: Bool = false {
-        didSet { bypassAtomic.store(isBypassed, ordering: .releasing) }
+        didSet { rtBypass.write(isBypassed) }
     }
 
-    public var rateHz: Double = 0.65        { didSet { publishSnapshot() } }
-    public var depthMs: Double = 4.2        { didSet { publishSnapshot() } }
-    public var centerDelayMs: Double = 14.0 { didSet { publishSnapshot() } }
-    public var feedbackPercent: Double = 15.0 { didSet { publishSnapshot() } }
-    public var toneLPFHz: Double = 7_500.0  { didSet { updateToneFilter() } }
+    public var rateHz: Double = 0.65              { didSet { publishSnapshot() } }
+    public var depthMs: Double = 4.2              { didSet { publishSnapshot() } }
+    public var centerDelayMs: Double = 14.0       { didSet { publishSnapshot() } }
+    public var feedbackPercent: Double = 15.0     { didSet { publishSnapshot() } }
+    public var toneLPFHz: Double = 7_500.0        { didSet { updateToneFilter() } }
     public var stereoWidthPercent: Double = 100.0 { didSet { publishSnapshot() } }
-    public var mixPercent: Double = 35.0    { didSet { publishSnapshot() } }
+    public var mixPercent: Double = 35.0          { didSet { publishSnapshot() } }
 
-    @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
-    @ObservationIgnored private var snap0 = ChorusSnapshot()
-    @ObservationIgnored private var snap1 = ChorusSnapshot()
-    @ObservationIgnored private let activeSlot = Atomic<Int>(0)
-    @ObservationIgnored private var snapLock = os_unfair_lock_s()
+    @ObservationIgnored private let rtBypass = ScalarMailbox<Bool>(false)
+    @ObservationIgnored private let controlLock = Mutex<Void>(())
+    @ObservationIgnored private let paramsMailbox: TripleBufferMailbox<efx_chorus_params_t>
+    @ObservationIgnored private var activeParams = efx_chorus_params_t()
+    @ObservationIgnored private var started = false
 
     @ObservationIgnored private let toneEngine: MultiChannelBiquadEngine
-    @ObservationIgnored private var delayRing: [Float] = []
-    @ObservationIgnored private var wetScratch: [Float] = []
-    @ObservationIgnored private var wetPtrs: [UnsafeMutablePointer<Float>] = []
-    @ObservationIgnored private var delayCapacity: Int = 8192 // power of two
-    @ObservationIgnored private var writeIdx: Int = 0
+    @ObservationIgnored private var delayRingMem: Autorelease.Memory
+    @ObservationIgnored private var wetScratchMem: Autorelease.Memory
+    @ObservationIgnored private var wetPtrsMem: Autorelease.Memory
+    @ObservationIgnored private var audioChunkPtrsMem: Autorelease.Memory
+    @ObservationIgnored private var delayCapacity: Int = 8192
+    @ObservationIgnored private var ringChannelCapacity: Int = 8
+    @ObservationIgnored private var scratchFrameCapacity: Int = 4096
+    @ObservationIgnored private var writeIdx: Int32 = 0
     @ObservationIgnored private var lfoPhase: Double = 0.0
     @ObservationIgnored private let resetAtomic = Atomic<Bool>(false)
 
@@ -58,11 +53,27 @@ public final class Chorus: EffectProcessor, @unchecked Sendable {
     @ObservationIgnored private var maxFrames: Int = 4096
 
     public init(sampleRate: Double = 48_000.0) {
-        self.sampleRate = max(8_000.0, sampleRate)
-        self.toneEngine = MultiChannelBiquadEngine(stages: 1, sampleRate: sampleRate, maxChannels: 8, maxFrames: 4096)
-        allocateBuffers(sampleRate: self.sampleRate, channels: 8, frames: 4096)
+        let sr = max(8_000.0, sampleRate)
+        self.sampleRate = sr
+        let initCap = Self.computeDelayCap(sampleRate: sr)
+        self.delayCapacity = initCap
+        self.ringChannelCapacity = 8
+        self.scratchFrameCapacity = 4096
+
+        let initParams = Self.makeCParams(
+            sampleRate: sr, rateHz: 0.65, depthMs: 4.2, centerDelayMs: 14.0,
+            feedbackPercent: 15.0, stereoWidthPercent: 100.0, mixPercent: 35.0
+        )
+        self.paramsMailbox = TripleBufferMailbox(repeating: initParams, count: 1)
+        self.activeParams = initParams
+
+        self.toneEngine = MultiChannelBiquadEngine(stages: 1, sampleRate: sr, maxChannels: 8, maxFrames: 4096)
+        self.delayRingMem = Autorelease.Memory(repeating: Float(0), count: 8 * initCap)
+        self.wetScratchMem = Autorelease.Memory(repeating: Float(0), count: 8 * 4096)
+        self.wetPtrsMem = Autorelease.Memory(byteCount: 8 * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+        self.audioChunkPtrsMem = Autorelease.Memory(byteCount: 8 * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+        rebuildWetPointers(channels: 8, frames: 4096)
         updateToneFilter()
-        publishSnapshot()
     }
 
     public func resetDefaults() {
@@ -75,43 +86,56 @@ public final class Chorus: EffectProcessor, @unchecked Sendable {
         mixPercent = 35.0
     }
 
-    private func allocateBuffers(sampleRate sr: Double, channels ch: Int, frames fr: Int) {
-        // Max delay ~60ms -> power-of-two capacity
+    private static func computeDelayCap(sampleRate sr: Double) -> Int {
         let needed = max(2048, Int(ceil(sr * 0.080)))
         var cap = 2048
         while cap < needed { cap <<= 1 }
-        delayCapacity = cap
-        if delayRing.count < ch * cap {
-            delayRing = [Float](repeating: 0, count: ch * cap)
+        return cap
+    }
+
+    private func rebuildWetPointers(channels: Int, frames: Int) {
+        let base = wetScratchMem.assumingMemoryBound(to: Float.self)
+        let ptrs = wetPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        for c in 0..<channels {
+            ptrs[c] = base.advanced(by: c * frames)
         }
-        if wetScratch.count < ch * fr {
-            wetScratch = [Float](repeating: 0, count: ch * fr)
-        }
-        let base = wetScratch.withUnsafeMutableBufferPointer { $0.baseAddress! }
-        wetPtrs = [UnsafeMutablePointer<Float>](repeating: base, count: ch)
+    }
+
+    private static func makeCParams(
+        sampleRate: Double,
+        rateHz: Double,
+        depthMs: Double,
+        centerDelayMs: Double,
+        feedbackPercent: Double,
+        stereoWidthPercent: Double,
+        mixPercent: Double
+    ) -> efx_chorus_params_t {
+        efx_chorus_params_t(
+            sample_rate: max(8_000.0, sampleRate),
+            rate_hz: max(0.05, min(8.0, rateHz)),
+            depth_ms: max(0.0, min(12.0, depthMs)),
+            center_delay_ms: max(3.0, min(35.0, centerDelayMs)),
+            stereo_spread_rad: (.pi * 0.5) * (max(0.0, min(100.0, stereoWidthPercent)) * 0.01),
+            feedback: Float(max(-75.0, min(75.0, feedbackPercent)) * 0.01),
+            mix: Float(max(0.0, min(100.0, mixPercent)) * 0.01)
+        )
     }
 
     private func updateToneFilter() {
         let fs = max(8_000.0, sampleRate)
         let hz = max(800.0, min(20_000.0, toneLPFHz))
-        let sec = Model.Biquad.LPF(ω₀: min(0.49, hz / fs), Q: 0.7071)
+        let sec = Model.Biquad.LPF(ω₀: min(0.49, hz / fs), Q: 0.7071067811865475)
         toneEngine.updateSections([sec])
     }
 
     private func publishSnapshot() {
-        let snap = ChorusSnapshot(
-            rateHz: max(0.05, min(8.0, rateHz)),
-            depthMs: max(0.0, min(12.0, depthMs)),
-            centerDelayMs: max(3.0, min(35.0, centerDelayMs)),
-            feedback: Float(max(-75.0, min(75.0, feedbackPercent)) * 0.01),
-            stereoSpreadRad: (.pi * 0.5) * (max(0.0, min(100.0, stereoWidthPercent)) * 0.01),
-            mix: Float(max(0.0, min(100.0, mixPercent)) * 0.01)
+        let p = Self.makeCParams(
+            sampleRate: sampleRate, rateHz: rateHz, depthMs: depthMs, centerDelayMs: centerDelayMs,
+            feedbackPercent: feedbackPercent, stereoWidthPercent: stereoWidthPercent, mixPercent: mixPercent
         )
-        os_unfair_lock_lock(&snapLock)
-        let next = 1 - activeSlot.load(ordering: .acquiring)
-        if next == 0 { snap0 = snap } else { snap1 = snap }
-        activeSlot.store(next, ordering: .releasing)
-        os_unfair_lock_unlock(&snapLock)
+        controlLock.withLock { _ in
+            paramsMailbox.write { $0[0] = p }
+        }
     }
 
     // MARK: - EffectProcessor
@@ -155,11 +179,34 @@ public final class Chorus: EffectProcessor, @unchecked Sendable {
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
-        self.sampleRate = max(8_000.0, sampleRate)
-        self.maxChannels = max(1, maxChannels)
-        self.maxFrames = max(64, maxFrames)
-        toneEngine.prepare(stages: 1, sampleRate: self.sampleRate, maxChannels: self.maxChannels, maxFrames: self.maxFrames)
-        allocateBuffers(sampleRate: self.sampleRate, channels: self.maxChannels, frames: self.maxFrames)
+        let sr = max(8_000.0, sampleRate)
+        let ch = max(1, maxChannels)
+        let fr = max(64, maxFrames)
+        self.sampleRate = sr
+        self.maxChannels = ch
+        self.maxFrames = fr
+        self.started = false
+
+        toneEngine.prepare(stages: 1, sampleRate: sr, maxChannels: ch, maxFrames: fr)
+
+        let cap = Self.computeDelayCap(sampleRate: sr)
+        if cap != delayCapacity || ch > ringChannelCapacity {
+            delayCapacity = cap
+            ringChannelCapacity = max(ringChannelCapacity, ch)
+            delayRingMem = Autorelease.Memory(repeating: Float(0), count: ringChannelCapacity * cap)
+        } else {
+            memset(delayRingMem.start, 0, delayRingMem.count)
+        }
+        if ch > ringChannelCapacity || fr > scratchFrameCapacity {
+            ringChannelCapacity = max(ringChannelCapacity, ch)
+            scratchFrameCapacity = max(scratchFrameCapacity, fr)
+            wetScratchMem = Autorelease.Memory(repeating: Float(0), count: ringChannelCapacity * scratchFrameCapacity)
+            wetPtrsMem = Autorelease.Memory(byteCount: ringChannelCapacity * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+            audioChunkPtrsMem = Autorelease.Memory(byteCount: ringChannelCapacity * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+            rebuildWetPointers(channels: ringChannelCapacity, frames: scratchFrameCapacity)
+        }
+        writeIdx = 0
+        lfoPhase = 0.0
         updateToneFilter()
         publishSnapshot()
     }
@@ -169,88 +216,70 @@ public final class Chorus: EffectProcessor, @unchecked Sendable {
         toneEngine.requestReset()
     }
 
-    @inline(__always)
-    private static func readCubic(ring: UnsafePointer<Float>, mask: Int, writeIdx: Int, delaySamples: Double) -> Float {
-        let d = max(1.0, min(Double(mask - 3), delaySamples))
-        let intPart = Int(d)
-        let frac = Float(d - Double(intPart))
-        let i1 = (writeIdx - intPart) & mask
-        let i0 = (i1 + 1) & mask
-        let i2 = (i1 - 1) & mask
-        let i3 = (i1 - 2) & mask
-
-        let y0 = ring[i0], y1 = ring[i1], y2 = ring[i2], y3 = ring[i3]
-        let c0 = y1
-        let c1 = 0.5 * (y2 - y0)
-        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
-        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
-        return ((c3 * frac + c2) * frac + c1) * frac + c0
-    }
-
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0, !channels.isEmpty else { return }
+        guard !rtBypass.read(), frameCount > 0, let chBase = channels.baseAddress, !channels.isEmpty else { return }
+
         if resetAtomic.exchange(false, ordering: .acquiringAndReleasing) {
-            delayRing.withUnsafeMutableBufferPointer { buf in
-                if let p = buf.baseAddress { vDSP_vclr(p, 1, vDSP_Length(buf.count)) }
-            }
+            memset(delayRingMem.start, 0, delayRingMem.count)
             writeIdx = 0
             lfoPhase = 0.0
+            started = false
+        }
+
+        if !started {
+            activeParams = paramsMailbox.acquireLatest().pointer.pointee
+            started = true
+        } else {
+            let acq = paramsMailbox.acquireLatest()
+            if acq.updated { activeParams = acq.pointer.pointee }
         }
 
         let chCount = min(channels.count, maxChannels)
-        let s = (activeSlot.load(ordering: .acquiring) == 0) ? snap0 : snap1
-        let fs = sampleRate
-        let phaseInc = 2.0 * .pi * s.rateHz / fs
-        let centerSmp = s.centerDelayMs * 0.001 * fs
-        let depthSmp = s.depthMs * 0.001 * fs
-        let mask = delayCapacity - 1
-        let dryGain = 1.0 - s.mix
-        let wetGain = s.mix
+        let ringBase = delayRingMem.assumingMemoryBound(to: Float.self)
+        let wetBase = wetScratchMem.assumingMemoryBound(to: Float.self)
+        let wetPtrs = wetPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        let audioPtrs = audioChunkPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        let dryGain = 1.0 - activeParams.mix
+        let wetGain = activeParams.mix
 
         var offset = 0
-        delayRing.withUnsafeMutableBufferPointer { ringBuf in
-            wetScratch.withUnsafeMutableBufferPointer { wetBuf in
-                guard let ringBase = ringBuf.baseAddress, let wetBase = wetBuf.baseAddress else { return }
-
-                while offset < frameCount {
-                    let chunk = min(maxFrames, frameCount - offset)
-                    for i in 0..<chunk {
-                        let basePh = lfoPhase
-                        for ch in 0..<chCount {
-                            let chRing = ringBase.advanced(by: ch * delayCapacity)
-                            let phase = basePh + Double(ch) * s.stereoSpreadRad
-                            let modDelay = centerSmp + depthSmp * sin(phase)
-                            let delayed = Self.readCubic(ring: chRing, mask: mask, writeIdx: writeIdx, delaySamples: modDelay)
-                            let x = channels[ch][offset + i]
-                            chRing[writeIdx] = x + s.feedback * delayed
-                            wetBase[ch * maxFrames + i] = delayed
-                        }
-                        writeIdx = (writeIdx + 1) & mask
-                        lfoPhase += phaseInc
-                        if lfoPhase >= 2.0 * .pi { lfoPhase -= 2.0 * .pi }
-                    }
-
-                    for ch in 0..<chCount {
-                        wetPtrs[ch] = wetBase.advanced(by: ch * maxFrames)
-                    }
-                    wetPtrs.withUnsafeBufferPointer { wetSlice in
-                        toneEngine.process(
-                            channels: UnsafeBufferPointer(start: wetSlice.baseAddress, count: chCount),
-                            frameCount: chunk
-                        )
-                    }
-
-                    for ch in 0..<chCount {
-                        let dst = channels[ch].advanced(by: offset)
-                        let wetCh = wetBase.advanced(by: ch * maxFrames)
-                        for i in 0..<chunk {
-                            dst[i] = dryGain * dst[i] + wetGain * wetCh[i]
-                        }
-                    }
-
-                    offset += chunk
-                }
+        while offset < frameCount {
+            let chunk = min(scratchFrameCapacity, frameCount - offset)
+            for ch in 0..<chCount {
+                audioPtrs[ch] = chBase[ch].advanced(by: offset)
             }
+
+            withUnsafePointer(to: &activeParams) { pPtr in
+                efx_chorus_delay_f32(
+                    ringBase,
+                    Int32(delayCapacity),
+                    &writeIdx,
+                    &lfoPhase,
+                    pPtr,
+                    UnsafePointer(audioPtrs),
+                    wetBase,
+                    Int32(scratchFrameCapacity),
+                    Int32(chCount),
+                    Int32(chunk)
+                )
+            }
+
+            toneEngine.process(
+                channels: UnsafeBufferPointer(start: wetPtrs, count: chCount),
+                frameCount: chunk
+            )
+
+            efx_wet_dry_mix_f32(
+                UnsafePointer(audioPtrs),
+                UnsafePointer(wetBase),
+                Int32(scratchFrameCapacity),
+                Int32(chCount),
+                Int32(chunk),
+                dryGain,
+                wetGain
+            )
+
+            offset += chunk
         }
     }
 }

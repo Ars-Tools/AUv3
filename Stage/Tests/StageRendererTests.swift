@@ -123,7 +123,7 @@ import simd
         let emptyPx = try renderPixels(room: anechoic, matrix: persp)
         #expect(emptyPx.allSatisfy { $0 == 0 })
 
-        // 2. Smallest Booth (`3.5 x 4.0 x 2.6 m`, `rawDelta ≈ 2.0 m`): stays nearly crisp at Left/Back corner (`x=-1.75, y=+2.0` -> `px ≈ 181.3`).
+        // 2. Smallest Booth (`3.5 x 4.0 x 2.6 m`, `z = 6.0 m`, physical CoC ~ 1.0 px): stays crisp (~1 px optical transition) at Left/Back corner.
         var booth = RoomDesign()
         booth.enabled = true; booth.width = 3.5; booth.length = 4.0; booth.height = 2.6
         let boothPx = try renderPixels(room: booth, matrix: persp)
@@ -137,10 +137,10 @@ import simd
         let bSpan = bLeft - bBack
         #expect(bSpan > 8.0)
         let bMaxStep = zip(bRow, bRow.dropFirst()).map { abs($0 - $1) }.max() ?? 0
-        let bBackNeighborStep = abs(luma(boothPx, 183, 128) - luma(boothPx, 182, 128))
-        #expect(bMaxStep > 0.50 * bSpan && bMaxStep > 5.0 * bBackNeighborStep)
+        let bBackNeighborStep = abs(luma(boothPx, 185, 128) - luma(boothPx, 184, 128))
+        #expect(bMaxStep > 0.36 * bSpan && bMaxStep > 3.5 * bBackNeighborStep)
 
-        // 3. Cathedral (`26 x 44 x 23 m`) Perspective: far Left/Back corner (`x=-13, y=+22` -> `px = 128, py = 115`) gently blurs across multiple pixels.
+        // 3. Cathedral (`26 x 44 x 23 m`, `z = 26.0 m`, physical CoC ~ 2.6 px) Perspective: far Left/Back corner (`px = 128, py = 115`) blurs smoothly.
         var cathedral = RoomDesign()
         cathedral.enabled = true; cathedral.width = 26; cathedral.length = 44; cathedral.height = 23
         let cathPx = try renderPixels(room: cathedral, matrix: persp)
@@ -156,7 +156,7 @@ import simd
         let cMidCount = cathRow.filter { $0 > cBack + 0.15 * cSpan && $0 < cLeft - 0.15 * cSpan }.count
         let cMaxStep = zip(cathRow, cathRow.dropFirst()).map { abs($0 - $1) }.max() ?? 0
         #expect(cMidCount >= 4)
-        #expect(cMaxStep < 0.40 * cSpan && (cMaxStep / cSpan) < (bMaxStep / bSpan))
+        #expect(cMaxStep < 0.35 * cSpan && (cMaxStep / cSpan) < 0.70 * (bMaxStep / bSpan))
 
         // 4. Same Cathedral Left/Back corner in Orthographic `Plan` projection (`orthoCorner`): crisp 1-pixel step between `px = 255` and `px = 256`!
         let orthoPx = try renderPixels(room: cathedral, matrix: orthoCorner)

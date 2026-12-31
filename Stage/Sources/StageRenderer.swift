@@ -1,3 +1,8 @@
+//
+//  StageRenderer.swift
+//  AUv3.Stage — Metal 4 Stage Pass Renderer (Ray-Slab Thin-Lens Room + Crisp Mic Ribbons + Closed 3D Array Gizmo)
+//
+
 import CoreGraphics
 import Foundation
 import Metal
@@ -165,13 +170,13 @@ public struct RecordingGeometry: Equatable, Sendable {
         return lines
     }
 
-    /// Procedural 3D triangle mesh for the multi-mic centroid vertical axis and horizontal forward direction vector.
+    /// Watertight outward-CCW 3D triangle mesh for the multi-mic centroid vertical axis and horizontal aim vector.
     func arrayAxisTriangles() -> [ColoredVertex] {
         guard let axis = MicrophoneArrayAxis(microphones: microphones, plane: plane, lfeChannelMask: lfeChannelMask) else {
             return []
         }
         var tris: [ColoredVertex] = []
-        tris.reserveCapacity(240)
+        tris.reserveCapacity(360)
 
         let axisColor = SIMD4<Float>(
             min(1.0, tint.x * 1.08 + 0.06),
@@ -188,19 +193,26 @@ public struct RecordingGeometry: Equatable, Sendable {
         )
         let arcColor = SIMD4<Float>(vectorColor.x, vectorColor.y, vectorColor.z, 0.48)
 
-        func addQuad(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ d: SIMD3<Float>, _ col: SIMD4<Float>) {
+        func addTri(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ col: SIMD4<Float>) {
             tris.append(ColoredVertex(position: a, color: col))
             tris.append(ColoredVertex(position: b, color: col))
             tris.append(ColoredVertex(position: c, color: col))
-            tris.append(ColoredVertex(position: a, color: col))
-            tris.append(ColoredVertex(position: c, color: col))
-            tris.append(ColoredVertex(position: d, color: col))
+        }
+
+        func addQuad(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ d: SIMD3<Float>, _ col: SIMD4<Float>) {
+            addTri(a, b, c, col)
+            addTri(a, c, d, col)
+        }
+
+        func addDoubleSidedQuad(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ d: SIMD3<Float>, _ col: SIMD4<Float>) {
+            addQuad(a, b, c, d, col)
+            addQuad(a, d, c, b, col)
         }
 
         let base = SIMD3<Float>(axis.basePoint)
         let top = SIMD3<Float>(axis.topPoint)
 
-        // 1. Vertical centroid axis column (8-sided prism) + base ring on horizontal reference plane
+        // 1. Watertight 8-sided vertical centroid column + two-sided planar base ring
         let sides = 8
         let poleR: Float = 0.0055
         let ringIn: Float = 0.026
@@ -217,16 +229,17 @@ public struct RecordingGeometry: Equatable, Sendable {
             let t0 = top + SIMD3(c0 * poleR, s0 * poleR, 0)
             let t1 = top + SIMD3(c1 * poleR, s1 * poleR, 0)
             addQuad(b0, b1, t1, t0, axisColor)
+            addTri(top, t0, t1, axisColor)
+            addTri(base, b1, b0, axisColor)
 
-            // Base ring on plane
             let r0i = SIMD3(base.x + c0 * ringIn, base.y + s0 * ringIn, ringZ)
             let r1i = SIMD3(base.x + c1 * ringIn, base.y + s1 * ringIn, ringZ)
             let r1o = SIMD3(base.x + c1 * ringOut, base.y + s1 * ringOut, ringZ)
             let r0o = SIMD3(base.x + c0 * ringOut, base.y + s0 * ringOut, ringZ)
-            addQuad(r0i, r1i, r1o, r0o, ringColor)
+            addDoubleSidedQuad(r0i, r0o, r1o, r1i, ringColor)
         }
 
-        // 2. Horizontal forward direction vector shaft + 3D arrowhead on `z = plane`
+        // 2. Watertight 3D shaft + closed 4-face pyramidal arrowhead (`{fwd, side, up}` RH basis)
         let fwd = SIMD3<Float>(Float(axis.forwardXY.x), Float(axis.forwardXY.y), 0)
         let side = SIMD3<Float>(-fwd.y, fwd.x, 0)
         let up = SIMD3<Float>(0, 0, 1)
@@ -237,64 +250,52 @@ public struct RecordingGeometry: Equatable, Sendable {
         let shaftHalfW: Float = 0.0055
         let shaftHalfH: Float = 0.0035
 
-        // Rectangular 3D shaft (top + two sides)
-        addQuad(
-            start - side * shaftHalfW + up * shaftHalfH,
-            start + side * shaftHalfW + up * shaftHalfH,
-            neck + side * shaftHalfW + up * shaftHalfH,
-            neck - side * shaftHalfW + up * shaftHalfH,
-            vectorColor
-        )
-        addQuad(
-            start + side * shaftHalfW - up * shaftHalfH,
-            start + side * shaftHalfW + up * shaftHalfH,
-            neck + side * shaftHalfW + up * shaftHalfH,
-            neck + side * shaftHalfW - up * shaftHalfH,
-            vectorColor
-        )
-        addQuad(
-            start - side * shaftHalfW + up * shaftHalfH,
-            start - side * shaftHalfW - up * shaftHalfH,
-            neck - side * shaftHalfW - up * shaftHalfH,
-            neck - side * shaftHalfW + up * shaftHalfH,
-            vectorColor
-        )
+        let sTL = start + side * shaftHalfW + up * shaftHalfH
+        let sTR = start - side * shaftHalfW + up * shaftHalfH
+        let sBL = start + side * shaftHalfW - up * shaftHalfH
+        let sBR = start - side * shaftHalfW - up * shaftHalfH
+        let nTL = neck + side * shaftHalfW + up * shaftHalfH
+        let nTR = neck - side * shaftHalfW + up * shaftHalfH
+        let nBL = neck + side * shaftHalfW - up * shaftHalfH
+        let nBR = neck - side * shaftHalfW - up * shaftHalfH
 
-        // 3D pyramidal arrowhead
+        addQuad(sTL, sTR, nTR, nTL, vectorColor) // +up
+        addQuad(sBR, sBL, nBL, nBR, vectorColor) // -up
+        addQuad(sTL, nTL, nBL, sBL, vectorColor) // +side
+        addQuad(sBR, nBR, nTR, sTR, vectorColor) // -side
+        addQuad(sBR, sTR, sTL, sBL, vectorColor) // -fwd cap
+
         let headHalfW: Float = 0.026
         let headHalfH: Float = 0.008
-        let hL = neck - side * headHalfW
-        let hR = neck + side * headHalfW
-        let hTop = neck + up * headHalfH
-        tris.append(ColoredVertex(position: hL, color: vectorColor))
-        tris.append(ColoredVertex(position: hR, color: vectorColor))
-        tris.append(ColoredVertex(position: tip, color: vectorColor))
+        let pT = neck + up * headHalfH
+        let pB = neck - up * headHalfH
+        let pL = neck + side * headHalfW
+        let pR = neck - side * headHalfW
 
-        tris.append(ColoredVertex(position: hL, color: vectorColor))
-        tris.append(ColoredVertex(position: tip, color: vectorColor))
-        tris.append(ColoredVertex(position: hTop, color: vectorColor))
+        addTri(tip, pL, pT, vectorColor)
+        addTri(tip, pB, pL, vectorColor)
+        addTri(tip, pR, pB, vectorColor)
+        addTri(tip, pT, pR, vectorColor)
+        addTri(pT, pR, pB, vectorColor)
+        addTri(pT, pB, pL, vectorColor)
 
-        tris.append(ColoredVertex(position: hTop, color: vectorColor))
-        tris.append(ColoredVertex(position: tip, color: vectorColor))
-        tris.append(ColoredVertex(position: hR, color: vectorColor))
-
-        // Subtle horizontal rotation arc (+/- 24 deg at vector radius)
+        // 3. Two-sided horizontal rotation arc (+/- 24 deg at vector radius)
         let baseAngle = Float(axis.forwardAngleRadians)
         let arcR = Float(axis.vectorLength)
         let arcHalfSpan: Float = 0.42
         let arcSteps = 10
         let arcHalfW: Float = 0.0028
         for s in 0..<arcSteps {
-            if s == 4 || s == 5 { continue } // Leave gap right at arrowhead tip
+            if s == 4 || s == 5 { continue }
             let t0 = -arcHalfSpan + (2.0 * arcHalfSpan) * Float(s) / Float(arcSteps)
             let t1 = -arcHalfSpan + (2.0 * arcHalfSpan) * Float(s + 1) / Float(arcSteps)
             let d0 = SIMD3<Float>(cos(baseAngle + t0), sin(baseAngle + t0), 0)
             let d1 = SIMD3<Float>(cos(baseAngle + t1), sin(baseAngle + t1), 0)
-            addQuad(
+            addDoubleSidedQuad(
                 SIMD3(base.x, base.y, ringZ) + d0 * (arcR - arcHalfW),
-                SIMD3(base.x, base.y, ringZ) + d1 * (arcR - arcHalfW),
-                SIMD3(base.x, base.y, ringZ) + d1 * (arcR + arcHalfW),
                 SIMD3(base.x, base.y, ringZ) + d0 * (arcR + arcHalfW),
+                SIMD3(base.x, base.y, ringZ) + d1 * (arcR + arcHalfW),
+                SIMD3(base.x, base.y, ringZ) + d1 * (arcR - arcHalfW),
                 arcColor
             )
         }
@@ -321,7 +322,17 @@ public final class StageRenderer {
         var eyeAndFocusDist: SIMD4<Float>
         var camRightAndLens: SIMD4<Float>
         var camUpAndFwdZ: SIMD4<Float>
-        var camFwdXYAndPad: SIMD4<Float>
+        var camFwdXYAndFocalPx: SIMD4<Float> // xy = camFwd.xy, z = focalPx, w = 0
+    }
+
+    private struct MeshState: @unchecked Sendable {
+        var recording: RecordingGeometry?
+        var vertices: (any MTLBuffer)?
+        var vertexCount: Int = 0
+        var roomSegmentCount: Int = 0
+        var gizmoVertices: (any MTLBuffer)?
+        var gizmoVertexCount: Int = 0
+        var activeSlot: Int = 0
     }
 
     public let metal4: Metal4Context
@@ -334,46 +345,46 @@ public final class StageRenderer {
     private let uniformBuffer: any MTLBuffer
     private let vertexTable: any MTL4ArgumentTable
     private let fragmentTable: any MTL4ArgumentTable
-    private var vertices: (any MTLBuffer)?
-    private var vertexCount = 0
-    private var roomSegmentCount = 0
-    private var gizmoVertices: (any MTLBuffer)?
-    private var gizmoVertexCount = 0
-    private var activeSlot = 0
+    private let meshLock = Mutex<MeshState>(MeshState())
 
     public var recording: RecordingGeometry? {
-        didSet {
-            guard recording != oldValue else { return }
-            let oldVertices = vertices
-            let oldGizmo = gizmoVertices
-            guard let geometry = recording else {
-                metal4.swapResident(old: oldVertices, new: nil, retiringSlot: activeSlot)
-                metal4.swapResident(old: oldGizmo, new: nil, retiringSlot: activeSlot)
-                vertices = nil
-                vertexCount = 0
-                roomSegmentCount = 0
-                gizmoVertices = nil
-                gizmoVertexCount = 0
-                return
-            }
-            let mesh = geometry.wireframe()
-            vertexCount = mesh.vertices.count
-            roomSegmentCount = geometry.room.enabled ? 12 : 0
-            let newVertices = mesh.vertices.withUnsafeBytes { bytes -> (any MTLBuffer)? in
-                guard !bytes.isEmpty, let data = bytes.baseAddress else { return nil }
-                return metal4.device.makeBuffer(bytes: data, length: bytes.count, options: .storageModeShared)
-            }
-            metal4.swapResident(old: oldVertices, new: newVertices, retiringSlot: activeSlot)
-            vertices = newVertices
+        get { meshLock.withLock { $0.recording } }
+        set {
+            meshLock.withLock { state in
+                guard newValue != state.recording else { return }
+                state.recording = newValue
+                let oldVertices = state.vertices
+                let oldGizmo = state.gizmoVertices
+                let slot = state.activeSlot
+                guard let geometry = newValue else {
+                    metal4.swapResident(old: oldVertices, new: nil, retiringSlot: slot)
+                    metal4.swapResident(old: oldGizmo, new: nil, retiringSlot: slot)
+                    state.vertices = nil
+                    state.vertexCount = 0
+                    state.roomSegmentCount = 0
+                    state.gizmoVertices = nil
+                    state.gizmoVertexCount = 0
+                    return
+                }
+                let mesh = geometry.wireframe()
+                state.vertexCount = mesh.vertices.count
+                state.roomSegmentCount = geometry.room.enabled ? 12 : 0
+                let newVertices = mesh.vertices.withUnsafeBytes { bytes -> (any MTLBuffer)? in
+                    guard !bytes.isEmpty, let data = bytes.baseAddress else { return nil }
+                    return metal4.device.makeBuffer(bytes: data, length: bytes.count, options: .storageModeShared)
+                }
+                metal4.swapResident(old: oldVertices, new: newVertices, retiringSlot: slot)
+                state.vertices = newVertices
 
-            let tris = geometry.arrayAxisTriangles()
-            gizmoVertexCount = tris.count
-            let newGizmo = tris.withUnsafeBytes { bytes -> (any MTLBuffer)? in
-                guard !bytes.isEmpty, let data = bytes.baseAddress else { return nil }
-                return metal4.device.makeBuffer(bytes: data, length: bytes.count, options: .storageModeShared)
+                let tris = geometry.arrayAxisTriangles()
+                state.gizmoVertexCount = tris.count
+                let newGizmo = tris.withUnsafeBytes { bytes -> (any MTLBuffer)? in
+                    guard !bytes.isEmpty, let data = bytes.baseAddress else { return nil }
+                    return metal4.device.makeBuffer(bytes: data, length: bytes.count, options: .storageModeShared)
+                }
+                metal4.swapResident(old: oldGizmo, new: newGizmo, retiringSlot: slot)
+                state.gizmoVertices = newGizmo
             }
-            metal4.swapResident(old: oldGizmo, new: newGizmo, retiringSlot: activeSlot)
-            gizmoVertices = newGizmo
         }
     }
 
@@ -508,7 +519,10 @@ public final class StageRenderer {
         instrument: Instrument,
         snapshot: Instrument.Snapshot
     ) -> Bool {
-        activeSlot = slot
+        let meshSnap = meshLock.withLock { state -> MeshState in
+            state.activeSlot = slot
+            return state
+        }
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         defer { encoder.endEncoding() }
 
@@ -517,9 +531,11 @@ public final class StageRenderer {
         let gpuBase = uniformBuffer.gpuAddress + UInt64(slotOffset)
         let hasDepth = (pass.depthAttachment.texture != nil)
         let m = context.projection.matrix
+        let vpW = Float(max(1.0, context.projection.size.width))
+        let vpH = Float(max(1.0, context.projection.size.height))
 
         // 1. Fullscreen Ray-Slab Room Shell at `ndcZ = 0.9998` FIRST (Apple TBDR HSR-culled behind opaque piano).
-        if let rec = recording, rec.room.enabled {
+        if let rec = meshSnap.recording, rec.room.enabled {
             let c = SIMD3<Float>(rec.layout.center)
             let halfSpan = SIMD3<Float>(Float(rec.room.width) * 0.5, Float(rec.room.length) * 0.5, 0)
             let rMin = c - halfSpan
@@ -535,6 +551,7 @@ public final class StageRenderer {
             let camUp: SIMD3<Float>
             let focusDist: Float
             let lensRadius: Float
+            let focalPx: Float
 
             if isOrtho {
                 camFwd = SIMD3<Float>(0, 0, -1)
@@ -542,6 +559,7 @@ public final class StageRenderer {
                 camUp = SIMD3<Float>(0, 1, 0)
                 focusDist = 1.0
                 lensRadius = 0.0
+                focalPx = 0.0
             } else {
                 camFwd = rawFwd / fwdLen
                 let upRef: SIMD3<Float> = abs(camFwd.z) > 0.99
@@ -551,7 +569,11 @@ public final class StageRenderer {
                 camUp = simd_cross(camRight, camFwd)
                 let focusPoint = c + SIMD3<Float>(0, 0, Float(rec.plane))
                 focusDist = max(0.75, simd_dot(focusPoint - context.eye, camFwd))
-                lensRadius = 0.085
+                lensRadius = 0.048 // 4.8 cm physical stage portrait pupil (85 mm f/1.8)
+
+                let row0 = SIMD3<Float>(m.columns.0.x, m.columns.1.x, m.columns.2.x)
+                let row1 = SIMD3<Float>(m.columns.0.y, m.columns.1.y, m.columns.2.y)
+                focalPx = max(0.5 * vpW * simd_length(row0), 0.5 * vpH * simd_length(row1))
             }
 
             let roomUniforms = StageRoomUniforms(
@@ -562,7 +584,7 @@ public final class StageRenderer {
                 eyeAndFocusDist: SIMD4<Float>(context.eye.x, context.eye.y, context.eye.z, focusDist),
                 camRightAndLens: SIMD4<Float>(camRight.x, camRight.y, camRight.z, lensRadius),
                 camUpAndFwdZ: SIMD4<Float>(camUp.x, camUp.y, camUp.z, camFwd.z),
-                camFwdXYAndPad: SIMD4<Float>(camFwd.x, camFwd.y, 0, 0)
+                camFwdXYAndFocalPx: SIMD4<Float>(camFwd.x, camFwd.y, focalPx, 0)
             )
             rawSlot.advanced(by: 256).storeBytes(of: roomUniforms, as: StageRoomUniforms.self)
 
@@ -578,21 +600,16 @@ public final class StageRenderer {
 
         // 2. Host 3D instrument render pass.
         instrument.encodeInstrument(into: encoder, snapshot: snapshot, slot: slot, context: context)
-        guard let geometry = recording else { return true }
+        guard let geometry = meshSnap.recording else { return true }
 
-        // 3. Crisp anti-aliased Microphone / Plane-Spoke ribbons (skipping the 12 Room wireframe segments) + 3D Array Gizmo.
-        let totalSegments = vertexCount / 2
-        let startSegment = min(roomSegmentCount, totalSegments)
+        // 3. Crisp anti-aliased Microphone / Plane-Spoke ribbons + closed backface-culled 3D Array Gizmo.
+        let totalSegments = meshSnap.vertexCount / 2
+        let startSegment = min(meshSnap.roomSegmentCount, totalSegments)
         let micSegmentCount = max(0, totalSegments - startSegment)
 
         let lineUniforms = StageLineUniforms(
             matrix: m,
-            viewportAndStart: SIMD4<Float>(
-                Float(max(1.0, context.projection.size.width)),
-                Float(max(1.0, context.projection.size.height)),
-                Float(startSegment),
-                0
-            ),
+            viewportAndStart: SIMD4<Float>(vpW, vpH, Float(startSegment), 0),
             tint: geometry.tint
         )
         rawSlot.storeBytes(of: lineUniforms, as: StageLineUniforms.self)
@@ -600,7 +617,7 @@ public final class StageRenderer {
         encoder.setDepthStencilState(hasDepth ? depth : noDepth)
         encoder.setCullMode(.none)
 
-        if let vertices, micSegmentCount > 0 {
+        if let vertices = meshSnap.vertices, micSegmentCount > 0 {
             vertexTable.setAddress(vertices.gpuAddress, index: 0)
             vertexTable.setAddress(gpuBase, index: 1)
             encoder.setRenderPipelineState(pipeline)
@@ -613,12 +630,15 @@ public final class StageRenderer {
             )
         }
 
-        if let gizmoVertices, gizmoVertexCount > 0 {
+        if let gizmoVertices = meshSnap.gizmoVertices, meshSnap.gizmoVertexCount > 0 {
+            encoder.setFrontFacing(.counterClockwise)
+            encoder.setCullMode(.back)
             vertexTable.setAddress(gizmoVertices.gpuAddress, index: 0)
             vertexTable.setAddress(gpuBase, index: 1)
             encoder.setRenderPipelineState(gizmoPipeline)
             encoder.setArgumentTable(vertexTable, stages: .vertex)
-            encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: gizmoVertexCount)
+            encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: meshSnap.gizmoVertexCount)
+            encoder.setCullMode(.none)
         }
 
         return true

@@ -1,15 +1,15 @@
 //
 //  GraphicDSP.swift
-//  AUv3.EQ — 10-Band ISO Octave Graphic Equalizer (MUTE.FSP + MUTE.KSP)
+//  AUv3.EQ — 10-Band ISO Octave Graphic Equalizer (`MUTE.FSP` + `MUCE.Auxiliary` + C11 `/ a0`-Last)
 //
 
 import AudioToolbox
+import Auxiliary
 import Effector
 import FSP
 import Foundation
 import Observation
 import Style
-import Synchronization
 import Visualizers
 
 @Observable
@@ -28,7 +28,7 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
     public let effectName = "10-Band Graphic EQ"
 
     public var isBypassed: Bool = false {
-        didSet { bypassAtomic.store(isBypassed, ordering: .releasing) }
+        didSet { rtBypass.write(isBypassed) }
     }
 
     public var bandGainsDB: [Double] {
@@ -45,18 +45,22 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
         didSet {
             let clamped = max(-18.0, min(18.0, outputGainDB))
             if clamped != outputGainDB { outputGainDB = clamped; return }
-            let lin = Float(pow(10.0, clamped / 20.0))
-            outputGainBits.store(lin.bitPattern, ordering: .releasing)
+            rtOutputGainLinear.write(Float(pow(10.0, clamped / 20.0)))
         }
     }
 
-    @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
-    @ObservationIgnored private let outputGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
+    @ObservationIgnored private let rtBypass = ScalarMailbox<Bool>(false)
+    @ObservationIgnored private let rtOutputGainLinear = ScalarMailbox<Float>(1.0)
     @ObservationIgnored private var engine: EQFilterBank
+    @ObservationIgnored private var tapChannelCapacity: Int
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
-    @ObservationIgnored public let spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096)
+    @ObservationIgnored public private(set) var spectrumTap: AudioTap
+    @ObservationIgnored package var lastActiveChannelCount: Int { engine.lastActiveChannelCount }
 
-    public init(sampleRate: Double = 48_000.0) {
+    public init(sampleRate: Double = 48_000.0, spectrumChannels: Int = 2) {
+        let safeCh = max(1, spectrumChannels)
+        self.tapChannelCapacity = safeCh
+        self.spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096, maxChannels: safeCh)
         self.bandGainsDB = Array(repeating: 0.0, count: Self.iso10FrequenciesHz.count)
         self.sampleRate = max(8_000.0, sampleRate)
         self.engine = EQFilterBank(stages: Self.iso10FrequenciesHz.count, sampleRate: self.sampleRate)
@@ -68,7 +72,7 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
         return zip(Self.iso10FrequenciesHz, bandGainsDB).map { freqHz, gainDB in
             let clampedDB = max(-15.0, min(15.0, gainDB))
             guard abs(clampedDB) > 1.0e-4, freqHz < fs * 0.48 else {
-                return Model.Biquad.PEQ(ω₀: 0.125, Q: 1.0, dB: 0.0)
+                return .identity
             }
             let w0 = max(0.0002, min(0.475, freqHz / fs))
             return Model.Biquad.PEQ(ω₀: w0, BW: 0.92, dB: clampedDB)
@@ -96,7 +100,7 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
     // MARK: - EffectProcessor Conformance
 
     public var parameterDescriptors: [ParameterDescriptor] {
-        var list = Self.iso10FrequenciesHz.enumerated().map { idx, hz in
+        var list = Self.iso10FrequenciesHz.indices.map { idx in
             ParameterDescriptor(
                 id: "band.\(idx)",
                 name: "\(Self.iso10ShortLabels[idx]) Hz",
@@ -135,8 +139,17 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
         self.sampleRate = max(8_000.0, sampleRate)
-        engine = EQFilterBank(stages: Self.iso10FrequenciesHz.count, sampleRate: self.sampleRate,
-                              maxChannels: maxChannels, maxFrames: maxFrames)
+        let safeCh = max(1, maxChannels)
+        if safeCh > tapChannelCapacity {
+            tapChannelCapacity = safeCh
+            spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096, maxChannels: safeCh)
+        }
+        engine = EQFilterBank(
+            stages: Self.iso10FrequenciesHz.count,
+            sampleRate: self.sampleRate,
+            maxChannels: safeCh,
+            maxFrames: maxFrames
+        )
         pushCoefficients()
     }
 
@@ -146,11 +159,11 @@ public final class GraphicEQ: EffectProcessor, @unchecked Sendable {
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
         guard frameCount > 0 else { return }
-        if bypassAtomic.load(ordering: .acquiring) {
+        if rtBypass.read() {
             spectrumTap.pushChannels(channels, count: frameCount)
             return
         }
-        let linGain = Float(bitPattern: outputGainBits.load(ordering: .acquiring))
+        let linGain = rtOutputGainLinear.read()
         engine.process(channels: channels, frameCount: frameCount, outputGainLinear: linGain)
         spectrumTap.pushChannels(channels, count: frameCount)
     }

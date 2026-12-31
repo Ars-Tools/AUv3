@@ -1,17 +1,17 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// MARK: - Fullscreen Ray-Slab Room Shell with Physical Thin-Lens Vogel DoF
+// MARK: - Fullscreen Ray-Slab Room Shell with Continuous Physical Thin-Lens Vogel DoF
 
 struct StageRoomUniforms {
     float4x4 invMatrix;
-    float4   roomMin;         // xyz = min corner, w = floorAbsorption
-    float4   roomMax;         // xyz = max corner, w = wallAbsorption
-    float4   stageCenter;     // xyz = stage layout center, w = ceilingAbsorption
-    float4   eyeAndFocusDist; // xyz = camera eye, w = focusDist
-    float4   camRightAndLens; // xyz = camRight, w = lensRadius (0 in orthographic Plan mode)
-    float4   camUpAndFwdZ;    // xyz = camUp, w = camFwd.z
-    float4   camFwdXYAndPad;  // xy = camFwd.xy, zw = 0
+    float4   roomMin;            // xyz = min corner, w = floorAbsorption
+    float4   roomMax;            // xyz = max corner, w = wallAbsorption
+    float4   stageCenter;        // xyz = stage layout center, w = ceilingAbsorption
+    float4   eyeAndFocusDist;    // xyz = camera eye, w = focusDist
+    float4   camRightAndLens;    // xyz = camRight, w = lensRadius (0 in orthographic Plan mode)
+    float4   camUpAndFwdZ;       // xyz = camUp, w = camFwd.z
+    float4   camFwdXYAndFocalPx; // xy = camFwd.xy, z = focalPx, w = 0
 };
 
 struct StageRoomOut {
@@ -94,18 +94,34 @@ static inline float3 shadeRoomSurface(float3 p, uint faceID, constant StageRoomU
 
     float wallAbs = saturate(uni.roomMax.w);
     float3 wallBase;
+    float3 wallN;
     switch (faceID) {
-    case 2u: wallBase = float3(0.136f, 0.136f, 0.154f); break; // Left (+X inward)
-    case 3u: wallBase = float3(0.116f, 0.120f, 0.140f); break; // Right (-X inward)
-    case 4u: wallBase = float3(0.045f, 0.049f, 0.064f); break; // Front (+Y inward)
-    default: wallBase = float3(0.052f, 0.056f, 0.072f); break; // Back (-Y inward)
+    case 2u:
+        wallBase = float3(0.136f, 0.136f, 0.154f);
+        wallN    = float3(+1.0f, 0.0f, 0.0f);
+        break;
+    case 3u:
+        wallBase = float3(0.116f, 0.120f, 0.140f);
+        wallN    = float3(-1.0f, 0.0f, 0.0f);
+        break;
+    case 4u:
+        wallBase = float3(0.045f, 0.049f, 0.064f);
+        wallN    = float3(0.0f, +1.0f, 0.0f);
+        break;
+    default:
+        wallBase = float3(0.052f, 0.056f, 0.072f);
+        wallN    = float3(0.0f, -1.0f, 0.0f);
+        break;
     }
     wallBase *= (1.05f - 0.16f * wallAbs);
 
     float3 lampPos = float3(uni.stageCenter.xy, min(rMax.z - 0.25f, uni.stageCenter.z + 3.4f));
-    float3 dLamp = p - lampPos;
-    float spill = 1.0f / (1.0f + 0.065f * dot(dLamp, dLamp));
-    float3 wallSpill = float3(0.145f, 0.132f, 0.112f) * (spill * spill);
+    float3 toLamp = lampPos - p;
+    float dLamp2 = dot(toLamp, toLamp);
+    float cosInc = saturate(dot(wallN, toLamp * rsqrt(max(1.0e-4f, dLamp2))));
+    float lambert = 0.30f + 0.70f * cosInc;
+    float spill = 1.0f / (1.0f + 0.065f * dLamp2);
+    float3 wallSpill = float3(0.145f, 0.132f, 0.112f) * (spill * spill) * lambert;
 
     float hAboveFloor = max(0.0f, p.z - rMin.z);
     float hFrac = saturate(hAboveFloor / max(1.5f, span.z));
@@ -201,34 +217,36 @@ fragment half4 stageRoomFragment(
         return half4(half3(saturate(centerCol)), 1.0h);
     }
 
-    if (!centerHit) {
-        // Fast skip for backdrop pixels well outside the cutaway room's CoC skirt (maxLens = 0.12 m).
-        float3 safeC = select(centerDir, copysign(float3(1.0e-7f), centerDir), abs(centerDir) < 1.0e-7f);
-        float3 invC = 1.0f / safeC;
-        float3 e0 = ((uni.roomMin.xyz - 0.60f) - eye) * invC;
-        float3 e1 = ((uni.roomMax.xyz + 0.60f) - eye) * invC;
-        float3 eNear = min(e0, e1);
-        float3 eFar  = max(e0, e1);
-        float eIn  = max(0.0f, max(eNear.x, max(eNear.y, eNear.z)));
-        float eOut = min(eFar.x, min(eFar.y, eFar.z));
-        if (eOut <= 0.0f || eIn > eOut) {
-            return half4(half3(saturate(centerCol)), 1.0h);
-        }
+    // Conservative expanded AABB test across the pupil skirt (`4 * lensRadius`) so silhouette halos are C0-continuous.
+    float skirt = 4.0f * lensRadius;
+    float3 safeC = select(centerDir, copysign(float3(1.0e-7f), centerDir), abs(centerDir) < 1.0e-7f);
+    float3 invC = 1.0f / safeC;
+    float3 e0 = ((uni.roomMin.xyz - skirt) - eye) * invC;
+    float3 e1 = ((uni.roomMax.xyz + skirt) - eye) * invC;
+    float3 eNear = min(e0, e1);
+    float3 eFar  = max(e0, e1);
+    float eIn  = max(0.0f, max(eNear.x, max(eNear.y, eNear.z)));
+    float eOut = min(eFar.x, min(eFar.y, eFar.z));
+    if (!centerHit && (eOut <= 0.0f || eIn > eOut)) {
+        return half4(half3(saturate(centerCol)), 1.0h);
     }
 
-    float3 camFwd = float3(uni.camFwdXYAndPad.xy, uni.camUpAndFwdZ.w);
-    float focusDist = uni.eyeAndFocusDist.w;
-    float3 rSpan = uni.roomMax.xyz - uni.roomMin.xyz;
-    float missOffset = min(0.5f * max(rSpan.x, rSpan.y), 4.0f);
-    float zFwd = centerHit ? dot(pHit - eye, camFwd) : (dot(uni.stageCenter.xyz - eye, camFwd) + missOffset);
-    float rawDelta = abs(zFwd - focusDist);
-    if (rawDelta <= 1.80f) {
+    // Exact physical Thin-Lens pixel Circle-of-Confusion: c_px = f_px * A * |z - z_f| / (z * z_f)
+    float3 camFwd = float3(uni.camFwdXYAndFocalPx.xy, uni.camUpAndFwdZ.w);
+    float focusDist = max(0.50f, uni.eyeAndFocusDist.w);
+    float3 refPt = centerHit ? pHit : (eye + eOut * centerDir);
+    float zFwd = max(0.35f, dot(refPt - eye, camFwd));
+    float focalPx = max(1.0f, uni.camFwdXYAndFocalPx.z);
+    float cocPx = focalPx * lensRadius * abs(zFwd - focusDist) / (zFwd * focusDist);
+
+    // Skip 16-tap lens gather only when true optical CoC radius is sub-pixel (< 0.5 px).
+    if (cocPx < 0.5f) {
         return half4(half3(saturate(centerCol)), 1.0h);
     }
 
     float fwdProj = max(0.15f, dot(centerDir, camFwd));
     float3 focalPoint = eye + (focusDist / fwdProj) * centerDir;
-    float aperture = min(0.12f, lensRadius * smoothstep(1.80f, 5.50f, rawDelta));
+    float aperture = min(lensRadius, 0.25f * zFwd);
 
     float ign = fract(52.9829189f * fract(dot(in.position.xy, float2(0.06711056f, 0.00583715f))));
     float phi0 = ign * 6.2831853f;
@@ -248,7 +266,9 @@ fragment half4 stageRoomFragment(
         acc += tap.z * shadeRoomRay(ok, focalPoint - ok, in.uv, uni, dummyHit, dummyP);
     }
 
-    return half4(half3(saturate(acc)), 1.0h);
+    float blend = saturate((cocPx - 0.5f) * 2.0f);
+    float3 outCol = mix(centerCol, acc, blend);
+    return half4(half3(saturate(outCol)), 1.0h);
 }
 
 // MARK: - Crisp Anti-Aliased Screen-Space Ribbon for Microphones & Plane Spokes
@@ -333,7 +353,7 @@ fragment half4 stageRibbonFragment(StageRibbonOut in [[stage_in]]) {
     return half4(in.color.rgb, in.color.a * sharp);
 }
 
-// MARK: - 3D Multi-Microphone Array Axis Gizmo
+// MARK: - Closed Watertight 3D Multi-Microphone Array Axis Gizmo
 
 struct GizmoVertexIn {
     float3 position;

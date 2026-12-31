@@ -125,8 +125,8 @@ struct EffectorTests {
         #expect(anti.currentGainReductionDB > 10.0)
         #expect(abs(a0[n - 1] + a1[n - 1]) < 1e-6)
 
-        // Exact numerical agreement (< 2e-5) against scalar soft-knee + parallel-mix reference across chunk boundaries
-        for knee in [6.0, 0.0] {
+        // Exact numerical agreement (< 2e-5) against scalar RMS-detector + soft-knee + parallel-mix reference across chunk boundaries
+        for (knee, rmsMs) in [(6.0, 5.0), (0.0, 5.0), (6.0, 0.0)] {
             let vecComp = Compressor(sampleRate: sr)
             vecComp.prepare(sampleRate: sr, maxChannels: 2, maxFrames: 256)
             vecComp.thresholdDB = -21.0
@@ -134,7 +134,8 @@ struct EffectorTests {
             vecComp.kneeDB = knee
             vecComp.attackMs = 8.0
             vecComp.releaseMs = 95.0
-            vecComp.sidechainHPFHz = 20.0 // bypass SC HPF to isolate detector/ballistics/vForce curve
+            vecComp.rmsWindowMs = rmsMs
+            vecComp.sidechainHPFHz = 20.0 // bypass SC HPF to isolate detector/ballistics curve
             vecComp.makeupDB = 3.5
             vecComp.mixPercent = 64.0
 
@@ -159,16 +160,18 @@ struct EffectorTests {
             let slope = Float(1.0 - 1.0 / 4.5)
             let halfKnee = Float(0.5 * knee)
             let kneeF = Float(knee)
+            let rmsC: Float = rmsMs > 0 ? Float(exp(-1.0 / (rmsMs * 0.001 * sr))) : 0.0
             let att = Float(exp(-1.0 / (0.008 * sr)))
             let rel = Float(exp(-1.0 / (0.095 * sr)))
             let makeup = Float(pow(10.0, 3.5 / 20.0))
             let mix = Float(0.64)
+            var rmsP: Float = 0.0
             var curGR: Float = 0.0
             var maxErr: Float = 0.0
             for i in 0..<frames {
-                // Linked detector: channel power average.
                 let power = 0.5 * (refInL[i] * refInL[i] + refInR[i] * refInR[i])
-                let over = 10.0 * log10f(max(1.0e-12, power)) - (-21.0)
+                rmsP = rmsC > 0 ? (rmsC * rmsP + (1.0 - rmsC) * power) : power
+                let over = 10.0 * log10f(max(1.0e-12, rmsP)) - (-21.0)
                 let targetGR: Float
                 if kneeF > 0.01 && abs(over) < halfKnee {
                     let u = over + halfKnee
@@ -183,7 +186,7 @@ struct EffectorTests {
                 let g = (1.0 - mix) + mix * powf(10.0, -curGR * 0.05) * makeup
                 maxErr = max(maxErr, abs(chL[i] - refInL[i] * g), abs(chR[i] - refInR[i] * g))
             }
-            #expect(maxErr < 2.0e-5, "Compressor knee=\(knee) differed from scalar reference by \(maxErr)")
+            #expect(maxErr < 2.0e-5, "Compressor knee=\(knee) rms=\(rmsMs) differed from scalar reference by \(maxErr)")
         }
     }
 

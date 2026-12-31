@@ -1,24 +1,17 @@
 //
 //  DelayDSP.swift
-//  AUv3.Space — Multi-Channel Stereo / Ping-Pong Delay with `MUTE.FSP` + `vDSP_biquadmD` Band-Limiting
+//  AUv3.Space — Stereo / True Ping-Pong Delay (`MUTE.FSP` + `MUCE.Auxiliary` + C11 Cubic Kernel)
 //
 
-import Accelerate
 import AudioToolbox
+import Auxiliary
 import Effector
+import EffectorKernels
 import FSP
 import Foundation
 import Observation
 import Style
 import Synchronization
-
-private struct DelaySnapshot: Sendable {
-    var timeLMs: Double = 375.0
-    var timeRMs: Double = 500.0
-    var feedback: Float = 0.38
-    var crossfeed: Float = 0.25
-    var mix: Float = 0.25
-}
 
 @Observable
 public final class StereoDelay: EffectProcessor, @unchecked Sendable {
@@ -26,30 +19,32 @@ public final class StereoDelay: EffectProcessor, @unchecked Sendable {
     public let effectName = "Stereo Ping-Pong Delay"
 
     public var isBypassed: Bool = false {
-        didSet { bypassAtomic.store(isBypassed, ordering: .releasing) }
+        didSet { rtBypass.write(isBypassed) }
     }
 
-    public var timeLMs: Double = 375.0        { didSet { publishSnapshot() } }
-    public var timeRMs: Double = 500.0        { didSet { publishSnapshot() } }
-    public var feedbackPercent: Double = 38.0 { didSet { publishSnapshot() } }
+    public var timeLMs: Double = 375.0         { didSet { publishSnapshot() } }
+    public var timeRMs: Double = 500.0         { didSet { publishSnapshot() } }
+    public var feedbackPercent: Double = 38.0  { didSet { publishSnapshot() } }
     public var crossfeedPercent: Double = 25.0 { didSet { publishSnapshot() } }
-    public var lowCutHz: Double = 140.0       { didSet { updateWetFilter() } }
-    public var highCutHz: Double = 6_200.0    { didSet { updateWetFilter() } }
-    public var mixPercent: Double = 25.0      { didSet { publishSnapshot() } }
+    public var lowCutHz: Double = 140.0        { didSet { updateWetFilter() } }
+    public var highCutHz: Double = 6_200.0     { didSet { updateWetFilter() } }
+    public var mixPercent: Double = 25.0       { didSet { publishSnapshot() } }
 
-    @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
-    @ObservationIgnored private var snap0 = DelaySnapshot()
-    @ObservationIgnored private var snap1 = DelaySnapshot()
-    @ObservationIgnored private let activeSlot = Atomic<Int>(0)
-    @ObservationIgnored private var snapLock = os_unfair_lock_s()
+    @ObservationIgnored private let rtBypass = ScalarMailbox<Bool>(false)
+    @ObservationIgnored private let controlLock = Mutex<Void>(())
+    @ObservationIgnored private let paramsMailbox: TripleBufferMailbox<efx_delay_params_t>
+    @ObservationIgnored private var activeParams = efx_delay_params_t()
+    @ObservationIgnored private var started = false
 
     @ObservationIgnored private let wetFilter: MultiChannelBiquadEngine
-    @ObservationIgnored private var delayRing: [Float] = []
-    @ObservationIgnored private var wetScratch: [Float] = []
-    @ObservationIgnored private var tapScratch: [Float] = [Float](repeating: 0, count: 8)
-    @ObservationIgnored private var wetPtrs: [UnsafeMutablePointer<Float>] = []
-    @ObservationIgnored private var delayCapacity: Int = 131_072 // power of two (~2.7s @ 48kHz)
-    @ObservationIgnored private var writeIdx: Int = 0
+    @ObservationIgnored private var delayRingMem: Autorelease.Memory
+    @ObservationIgnored private var wetScratchMem: Autorelease.Memory
+    @ObservationIgnored private var wetPtrsMem: Autorelease.Memory
+    @ObservationIgnored private var audioChunkPtrsMem: Autorelease.Memory
+    @ObservationIgnored private var delayCapacity: Int
+    @ObservationIgnored private var ringChannelCapacity: Int = 8
+    @ObservationIgnored private var scratchFrameCapacity: Int = 4096
+    @ObservationIgnored private var writeIdx: Int32 = 0
     @ObservationIgnored private var smoothDelaySamplesL: Double = 18_000.0
     @ObservationIgnored private var smoothDelaySamplesR: Double = 24_000.0
     @ObservationIgnored private let resetAtomic = Atomic<Bool>(false)
@@ -59,13 +54,27 @@ public final class StereoDelay: EffectProcessor, @unchecked Sendable {
     @ObservationIgnored private var maxFrames: Int = 4096
 
     public init(sampleRate: Double = 48_000.0) {
-        self.sampleRate = max(8_000.0, sampleRate)
-        self.wetFilter = MultiChannelBiquadEngine(stages: 2, sampleRate: sampleRate, maxChannels: 8, maxFrames: 4096)
-        allocateBuffers(sampleRate: self.sampleRate, channels: 8, frames: 4096)
-        smoothDelaySamplesL = timeLMs * 0.001 * self.sampleRate
-        smoothDelaySamplesR = timeRMs * 0.001 * self.sampleRate
+        let sr = max(8_000.0, sampleRate)
+        self.sampleRate = sr
+        let cap = Self.computeDelayCap(sampleRate: sr)
+        self.delayCapacity = cap
+        self.smoothDelaySamplesL = 375.0 * 0.001 * sr
+        self.smoothDelaySamplesR = 500.0 * 0.001 * sr
+
+        let initParams = Self.makeCParams(
+            sampleRate: sr, timeLMs: 375.0, timeRMs: 500.0,
+            feedbackPercent: 38.0, crossfeedPercent: 25.0, mixPercent: 25.0
+        )
+        self.paramsMailbox = TripleBufferMailbox(repeating: initParams, count: 1)
+        self.activeParams = initParams
+
+        self.wetFilter = MultiChannelBiquadEngine(stages: 2, sampleRate: sr, maxChannels: 8, maxFrames: 4096)
+        self.delayRingMem = Autorelease.Memory(repeating: Float(0), count: 8 * cap)
+        self.wetScratchMem = Autorelease.Memory(repeating: Float(0), count: 8 * 4096)
+        self.wetPtrsMem = Autorelease.Memory(byteCount: 8 * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+        self.audioChunkPtrsMem = Autorelease.Memory(byteCount: 8 * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+        rebuildWetPointers(channels: 8, frames: 4096)
         updateWetFilter()
-        publishSnapshot()
     }
 
     public func resetDefaults() {
@@ -78,44 +87,54 @@ public final class StereoDelay: EffectProcessor, @unchecked Sendable {
         mixPercent = 25.0
     }
 
-    private func allocateBuffers(sampleRate sr: Double, channels ch: Int, frames fr: Int) {
+    private static func computeDelayCap(sampleRate sr: Double) -> Int {
         let needed = max(65_536, Int(ceil(sr * 2.2)))
         var cap = 65_536
         while cap < needed { cap <<= 1 }
-        delayCapacity = cap
-        if delayRing.count < ch * cap {
-            delayRing = [Float](repeating: 0, count: ch * cap)
-        }
-        if wetScratch.count < ch * fr {
-            wetScratch = [Float](repeating: 0, count: ch * fr)
-        }
-        if tapScratch.count < ch {
-            tapScratch = [Float](repeating: 0, count: ch)
-        }
-        let base = wetScratch.withUnsafeMutableBufferPointer { $0.baseAddress! }
-        wetPtrs = [UnsafeMutablePointer<Float>](repeating: base, count: ch)
+        return cap
     }
 
-    private func updateWetFilter() {
-        let fs = max(8_000.0, sampleRate)
-        let hp = Model.Biquad.HPF(ω₀: max(20.0, min(1_500.0, lowCutHz)) / fs, Q: 0.7071)
-        let lp = Model.Biquad.LPF(ω₀: min(0.485, max(800.0, min(20_000.0, highCutHz)) / fs), Q: 0.7071)
-        wetFilter.updateSections([hp, lp])
+    private func rebuildWetPointers(channels: Int, frames: Int) {
+        let base = wetScratchMem.assumingMemoryBound(to: Float.self)
+        let ptrs = wetPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        for c in 0..<channels {
+            ptrs[c] = base.advanced(by: c * frames)
+        }
     }
 
-    private func publishSnapshot() {
-        let snap = DelaySnapshot(
-            timeLMs: max(5.0, min(2_000.0, timeLMs)),
-            timeRMs: max(5.0, min(2_000.0, timeRMs)),
+    private static func makeCParams(
+        sampleRate: Double,
+        timeLMs: Double,
+        timeRMs: Double,
+        feedbackPercent: Double,
+        crossfeedPercent: Double,
+        mixPercent: Double
+    ) -> efx_delay_params_t {
+        efx_delay_params_t(
+            sample_rate: max(8_000.0, sampleRate),
+            time_l_ms: max(5.0, min(2_000.0, timeLMs)),
+            time_r_ms: max(5.0, min(2_000.0, timeRMs)),
             feedback: Float(max(0.0, min(92.0, feedbackPercent)) * 0.01),
             crossfeed: Float(max(0.0, min(100.0, crossfeedPercent)) * 0.01),
             mix: Float(max(0.0, min(100.0, mixPercent)) * 0.01)
         )
-        os_unfair_lock_lock(&snapLock)
-        let next = 1 - activeSlot.load(ordering: .acquiring)
-        if next == 0 { snap0 = snap } else { snap1 = snap }
-        activeSlot.store(next, ordering: .releasing)
-        os_unfair_lock_unlock(&snapLock)
+    }
+
+    private func updateWetFilter() {
+        let fs = max(8_000.0, sampleRate)
+        let hp = Model.Biquad.HPF(ω₀: max(20.0, min(1_500.0, lowCutHz)) / fs, Q: 0.7071067811865475)
+        let lp = Model.Biquad.LPF(ω₀: min(0.485, max(800.0, min(20_000.0, highCutHz)) / fs), Q: 0.7071067811865475)
+        wetFilter.updateSections([hp, lp])
+    }
+
+    private func publishSnapshot() {
+        let p = Self.makeCParams(
+            sampleRate: sampleRate, timeLMs: timeLMs, timeRMs: timeRMs,
+            feedbackPercent: feedbackPercent, crossfeedPercent: crossfeedPercent, mixPercent: mixPercent
+        )
+        controlLock.withLock { _ in
+            paramsMailbox.write { $0[0] = p }
+        }
     }
 
     public var parameterDescriptors: [ParameterDescriptor] {
@@ -157,13 +176,35 @@ public final class StereoDelay: EffectProcessor, @unchecked Sendable {
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
-        self.sampleRate = max(8_000.0, sampleRate)
-        self.maxChannels = max(1, maxChannels)
-        self.maxFrames = max(64, maxFrames)
-        wetFilter.prepare(stages: 2, sampleRate: self.sampleRate, maxChannels: self.maxChannels, maxFrames: self.maxFrames)
-        allocateBuffers(sampleRate: self.sampleRate, channels: self.maxChannels, frames: self.maxFrames)
-        smoothDelaySamplesL = timeLMs * 0.001 * self.sampleRate
-        smoothDelaySamplesR = timeRMs * 0.001 * self.sampleRate
+        let sr = max(8_000.0, sampleRate)
+        let ch = max(1, maxChannels)
+        let fr = max(64, maxFrames)
+        self.sampleRate = sr
+        self.maxChannels = ch
+        self.maxFrames = fr
+        self.started = false
+
+        wetFilter.prepare(stages: 2, sampleRate: sr, maxChannels: ch, maxFrames: fr)
+
+        let cap = Self.computeDelayCap(sampleRate: sr)
+        if cap != delayCapacity || ch > ringChannelCapacity {
+            delayCapacity = cap
+            ringChannelCapacity = max(ringChannelCapacity, ch)
+            delayRingMem = Autorelease.Memory(repeating: Float(0), count: ringChannelCapacity * cap)
+        } else {
+            memset(delayRingMem.start, 0, delayRingMem.count)
+        }
+        if ch > ringChannelCapacity || fr > scratchFrameCapacity {
+            ringChannelCapacity = max(ringChannelCapacity, ch)
+            scratchFrameCapacity = max(scratchFrameCapacity, fr)
+            wetScratchMem = Autorelease.Memory(repeating: Float(0), count: ringChannelCapacity * scratchFrameCapacity)
+            wetPtrsMem = Autorelease.Memory(byteCount: ringChannelCapacity * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+            audioChunkPtrsMem = Autorelease.Memory(byteCount: ringChannelCapacity * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+            rebuildWetPointers(channels: ringChannelCapacity, frames: scratchFrameCapacity)
+        }
+        writeIdx = 0
+        smoothDelaySamplesL = max(5.0, min(2_000.0, timeLMs)) * 0.001 * sr
+        smoothDelaySamplesR = max(5.0, min(2_000.0, timeRMs)) * 0.001 * sr
         updateWetFilter()
         publishSnapshot()
     }
@@ -174,82 +215,74 @@ public final class StereoDelay: EffectProcessor, @unchecked Sendable {
     }
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0, !channels.isEmpty else { return }
+        guard !rtBypass.read(), frameCount > 0, let chBase = channels.baseAddress, !channels.isEmpty else { return }
+
         if resetAtomic.exchange(false, ordering: .acquiringAndReleasing) {
-            delayRing.withUnsafeMutableBufferPointer { buf in
-                if let p = buf.baseAddress { vDSP_vclr(p, 1, vDSP_Length(buf.count)) }
-            }
+            memset(delayRingMem.start, 0, delayRingMem.count)
             writeIdx = 0
-            let sSnap = (activeSlot.load(ordering: .acquiring) == 0) ? snap0 : snap1
-            smoothDelaySamplesL = sSnap.timeLMs * 0.001 * sampleRate
-            smoothDelaySamplesR = sSnap.timeRMs * 0.001 * sampleRate
+            let latest = paramsMailbox.acquireLatest().pointer.pointee
+            activeParams = latest
+            smoothDelaySamplesL = latest.time_l_ms * 0.001 * latest.sample_rate
+            smoothDelaySamplesR = latest.time_r_ms * 0.001 * latest.sample_rate
+            started = true
+        } else if !started {
+            let latest = paramsMailbox.acquireLatest().pointer.pointee
+            activeParams = latest
+            smoothDelaySamplesL = latest.time_l_ms * 0.001 * latest.sample_rate
+            smoothDelaySamplesR = latest.time_r_ms * 0.001 * latest.sample_rate
+            started = true
+        } else {
+            let acq = paramsMailbox.acquireLatest()
+            if acq.updated { activeParams = acq.pointer.pointee }
         }
 
         let chCount = min(channels.count, maxChannels)
-        let s = (activeSlot.load(ordering: .acquiring) == 0) ? snap0 : snap1
-        let targetL = s.timeLMs * 0.001 * sampleRate
-        let targetR = s.timeRMs * 0.001 * sampleRate
-        let slewCoeff = 1.0 - exp(-1.0 / max(32.0, 0.006 * sampleRate))
-        let mask = delayCapacity - 1
-        let dryGain = 1.0 - s.mix
-        let wetGain = s.mix
+        let ringBase = delayRingMem.assumingMemoryBound(to: Float.self)
+        let wetBase = wetScratchMem.assumingMemoryBound(to: Float.self)
+        let wetPtrs = wetPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        let audioPtrs = audioChunkPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        let dryGain = 1.0 - activeParams.mix
+        let wetGain = activeParams.mix
 
         var offset = 0
-        delayRing.withUnsafeMutableBufferPointer { ringBuf in
-            wetScratch.withUnsafeMutableBufferPointer { wetBuf in
-                guard let ringBase = ringBuf.baseAddress, let wetBase = wetBuf.baseAddress else { return }
-
-                while offset < frameCount {
-                    let chunk = min(maxFrames, frameCount - offset)
-                    for i in 0..<chunk {
-                        smoothDelaySamplesL += slewCoeff * (targetL - smoothDelaySamplesL)
-                        smoothDelaySamplesR += slewCoeff * (targetR - smoothDelaySamplesR)
-
-                        for ch in 0..<chCount {
-                            let dSmp = (ch % 2 == 0) ? smoothDelaySamplesL : smoothDelaySamplesR
-                            let clamped = max(1.0, min(Double(mask - 2), dSmp))
-                            let intD = Int(clamped)
-                            let frac = Float(clamped - Double(intD))
-                            let chRing = ringBase.advanced(by: ch * delayCapacity)
-                            let r0 = (writeIdx - intD) & mask
-                            let r1 = (r0 - 1) & mask
-                            tapScratch[ch] = chRing[r0] + frac * (chRing[r1] - chRing[r0])
-                        }
-
-                        for ch in 0..<chCount {
-                            let partner = (chCount >= 2) ? ((ch + 1) % chCount) : ch
-                            let selfTap = tapScratch[ch]
-                            let crossTap = tapScratch[partner]
-                            let blendedTap = (1.0 - s.crossfeed) * selfTap + s.crossfeed * crossTap
-                            let x = channels[ch][offset + i]
-                            ringBase[ch * delayCapacity + writeIdx] = tanh(x + s.feedback * blendedTap)
-                            wetBase[ch * maxFrames + i] = selfTap
-                        }
-
-                        writeIdx = (writeIdx + 1) & mask
-                    }
-
-                    for ch in 0..<chCount {
-                        wetPtrs[ch] = wetBase.advanced(by: ch * maxFrames)
-                    }
-                    wetPtrs.withUnsafeBufferPointer { wetSlice in
-                        wetFilter.process(
-                            channels: UnsafeBufferPointer(start: wetSlice.baseAddress, count: chCount),
-                            frameCount: chunk
-                        )
-                    }
-
-                    for ch in 0..<chCount {
-                        let dst = channels[ch].advanced(by: offset)
-                        let wetCh = wetBase.advanced(by: ch * maxFrames)
-                        for i in 0..<chunk {
-                            dst[i] = dryGain * dst[i] + wetGain * wetCh[i]
-                        }
-                    }
-
-                    offset += chunk
-                }
+        while offset < frameCount {
+            let chunk = min(scratchFrameCapacity, frameCount - offset)
+            for ch in 0..<chCount {
+                audioPtrs[ch] = chBase[ch].advanced(by: offset)
             }
+
+            withUnsafePointer(to: &activeParams) { pPtr in
+                efx_stereo_delay_f32(
+                    ringBase,
+                    Int32(delayCapacity),
+                    &writeIdx,
+                    &smoothDelaySamplesL,
+                    &smoothDelaySamplesR,
+                    pPtr,
+                    UnsafePointer(audioPtrs),
+                    wetBase,
+                    Int32(scratchFrameCapacity),
+                    Int32(chCount),
+                    Int32(chunk)
+                )
+            }
+
+            wetFilter.process(
+                channels: UnsafeBufferPointer(start: wetPtrs, count: chCount),
+                frameCount: chunk
+            )
+
+            efx_wet_dry_mix_f32(
+                UnsafePointer(audioPtrs),
+                UnsafePointer(wetBase),
+                Int32(scratchFrameCapacity),
+                Int32(chCount),
+                Int32(chunk),
+                dryGain,
+                wetGain
+            )
+
+            offset += chunk
         }
     }
 }

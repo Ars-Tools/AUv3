@@ -33,9 +33,18 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "EffectorKernels",
+            path: "EffectorKernels",
+            sources: ["Sources"],
+            publicHeadersPath: "include",
+            cSettings: commonCSettings
+        ),
+        .target(
             name: "Stage",
             dependencies: [
-                "Effector", "EQ", "Dynamics",
+                "EffectorKernels", "Effector", "EQ", "Dynamics",
+                .product(name: "MUCE.Auxiliary", package: "muce"),
+                .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUTE.FSP", package: "mute"),
                 .product(name: "MUTE.PSP", package: "mute"),
                 .product(name: "MUGE.Viewport", package: "muge"),
@@ -49,12 +58,21 @@ let package = Package(
             swiftSettings: commonSwiftSettings
         ),
         .testTarget(
-            name: "StageTests", dependencies: ["Stage", "EQ", .product(name: "MUTE.PSP", package: "mute"), .product(name: "MUIE.Visualizers", package: "muie")], path: "Stage/Tests",
+            name: "StageTests",
+            dependencies: [
+                "Stage", "EQ", "Dynamics", "Effector",
+                .product(name: "MUTE.DSP", package: "mute"),
+                .product(name: "MUTE.PSP", package: "mute"),
+                .product(name: "MUIE.Visualizers", package: "muie"),
+            ],
+            path: "Stage/Tests",
             cSettings: commonCSettings, swiftSettings: commonSwiftSettings
         ),
         .target(
             name: "Effector",
             dependencies: [
+                "EffectorKernels",
+                .product(name: "MUCE.Auxiliary", package: "muce"),
                 .product(name: "MUCE.Signal", package: "muce"),
                 .product(name: "MUTE.ASP", package: "mute"),
                 .product(name: "MUTE.DSP", package: "mute"),
@@ -70,7 +88,8 @@ let package = Package(
         .target(
             name: "EQ",
             dependencies: [
-                "Effector",
+                "EffectorKernels", "Effector",
+                .product(name: "MUCE.Auxiliary", package: "muce"),
                 .product(name: "MUTE.KSP", package: "mute"),
                 .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUTE.ESP", package: "mute"),
@@ -87,7 +106,9 @@ let package = Package(
         .target(
             name: "Dynamics",
             dependencies: [
-                "Effector",
+                "EffectorKernels", "Effector",
+                .product(name: "MUCE.Auxiliary", package: "muce"),
+                .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUTE.FSP", package: "mute"),
                 .product(name: "MUIE.Style", package: "muie"),
                 .product(name: "MUIE.Controls", package: "muie"),
@@ -101,7 +122,9 @@ let package = Package(
         .target(
             name: "Modulation",
             dependencies: [
-                "Effector",
+                "EffectorKernels", "Effector",
+                .product(name: "MUCE.Auxiliary", package: "muce"),
+                .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUTE.FSP", package: "mute"),
                 .product(name: "MUIE.Style", package: "muie"),
                 .product(name: "MUIE.Controls", package: "muie"),
@@ -114,7 +137,9 @@ let package = Package(
         .target(
             name: "Space",
             dependencies: [
-                "Effector",
+                "EffectorKernels", "Effector",
+                .product(name: "MUCE.Auxiliary", package: "muce"),
+                .product(name: "MUTE.DSP", package: "mute"),
                 .product(name: "MUTE.FSP", package: "mute"),
                 .product(name: "MUIE.Style", package: "muie"),
                 .product(name: "MUIE.Controls", package: "muie"),
@@ -127,7 +152,8 @@ let package = Package(
         .testTarget(
             name: "EffectorTests",
             dependencies: [
-                "Effector", "EQ", "Dynamics", "Modulation", "Space",
+                "EffectorKernels", "Effector", "EQ", "Dynamics", "Modulation", "Space",
+                .product(name: "MUCE.Auxiliary", package: "muce"),
                 .product(name: "MUCE.Signal", package: "muce"),
                 .product(name: "MUTE.ASP", package: "mute"),
                 .product(name: "MUTE.DSP", package: "mute"),

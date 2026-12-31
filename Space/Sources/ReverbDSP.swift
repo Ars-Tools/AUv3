@@ -1,79 +1,68 @@
 //
 //  ReverbDSP.swift
-//  AUv3.Space — Concert Hall Moorer-Schroeder Reverb with `MUTE.FSP` + `vDSP_biquadmD` Tone Shaping
+//  AUv3.Space — Concert Hall Moorer-Schroeder Reverb (`MUTE.FSP` + `MUCE.Auxiliary` + C11 Unity All-Pass)
 //
 
-import Accelerate
 import AudioToolbox
+import Auxiliary
 import Effector
+import EffectorKernels
 import FSP
 import Foundation
 import Observation
 import Style
 import Synchronization
 
-private struct ReverbSnapshot: Sendable {
-    var preDelaySamples: Int = 960
-    var decaySeconds: Double = 2.4
-    var roomSize: Double = 1.0
-    var damping: Float = 0.32
-    var diffusion: Float = 0.52
-    var stereoWidth: Float = 1.0
-    var mix: Float = 0.22
-}
-
 @Observable
 public final class Reverb: EffectProcessor, @unchecked Sendable {
-    // 8 mutually prime comb lengths (@ 48 kHz reference) + stereo offset of 23 samples
-    private static let baseCombLengths: [Int] = [1559, 1657, 1777, 1879, 1993, 2089, 2213, 2333]
-    private static let baseAllPassLengths: [Int] = [241, 557, 439, 347]
-    private static let stereoSpreadSamples = 29
+    // 16 mutually prime comb lengths (@ 48 kHz: 8 Left + 8 Right distinct primes)
+    private static let primeCombLengths: [Int] = [
+        1559, 1657, 1777, 1879, 1993, 2089, 2213, 2333,
+        1583, 1693, 1801, 1907, 2017, 2113, 2239, 2357,
+    ]
+    // 8 mutually prime all-pass lengths (@ 48 kHz: 4 Left + 4 Right distinct primes)
+    private static let primeAllPassLengths: [Int] = [
+        241, 557, 439, 347,
+        269, 587, 463, 373,
+    ]
 
     public let effectID = "space.reverb"
     public let effectName = "Concert Hall Reverb"
 
     public var isBypassed: Bool = false {
-        didSet { bypassAtomic.store(isBypassed, ordering: .releasing) }
+        didSet { rtBypass.write(isBypassed) }
     }
 
-    public var preDelayMs: Double = 20.0      { didSet { publishSnapshot() } }
-    public var decaySeconds: Double = 2.4     { didSet { publishSnapshot() } }
-    public var sizePercent: Double = 78.0     { didSet { publishSnapshot() } }
-    public var dampingPercent: Double = 32.0  { didSet { publishSnapshot() } }
+    public var preDelayMs: Double = 20.0       { didSet { publishSnapshot() } }
+    public var decaySeconds: Double = 2.4      { didSet { publishSnapshot() } }
+    public var sizePercent: Double = 78.0      { didSet { publishSnapshot() } }
+    public var dampingPercent: Double = 32.0   { didSet { publishSnapshot() } }
     public var diffusionPercent: Double = 72.0 { didSet { publishSnapshot() } }
-    public var lowCutHz: Double = 110.0       { didSet { updateToneFilter() } }
-    public var airShelfDB: Double = -1.5      { didSet { updateToneFilter() } }
-    public var mixPercent: Double = 22.0      { didSet { publishSnapshot() } }
+    public var lowCutHz: Double = 110.0        { didSet { updateToneFilter() } }
+    public var airShelfDB: Double = -1.5       { didSet { updateToneFilter() } }
+    public var mixPercent: Double = 22.0       { didSet { publishSnapshot() } }
 
-    @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
-    @ObservationIgnored private var snap0 = ReverbSnapshot()
-    @ObservationIgnored private var snap1 = ReverbSnapshot()
-    @ObservationIgnored private let activeSlot = Atomic<Int>(0)
-    @ObservationIgnored private var snapLock = os_unfair_lock_s()
+    @ObservationIgnored private let rtBypass = ScalarMailbox<Bool>(false)
+    @ObservationIgnored private let controlLock = Mutex<Void>(())
+    @ObservationIgnored private let paramsMailbox: TripleBufferMailbox<efx_reverb_params_t>
+    @ObservationIgnored private var activeParams = efx_reverb_params_t()
+    @ObservationIgnored private var tankState = efx_reverb_state_t()
+    @ObservationIgnored private var started = false
 
     @ObservationIgnored private let toneEngine: MultiChannelBiquadEngine
 
-    // Pre-allocated delay lines for Left/Even (side 0) & Right/Odd (side 1)
-    @ObservationIgnored private var preDelayRing: [Float] = []
-    @ObservationIgnored private var preDelayMask: Int = 16_383
-    @ObservationIgnored private var preDelayWrite: Int = 0
+    @ObservationIgnored private var preDelayRingMem: Autorelease.Memory
+    @ObservationIgnored private var preDelayCap: Int
+    @ObservationIgnored private var combRingsMem: Autorelease.Memory
+    @ObservationIgnored private var maxCombCap: Int
+    @ObservationIgnored private var apRingsMem: Autorelease.Memory
+    @ObservationIgnored private var maxAPCap: Int
 
-    @ObservationIgnored private var combBuffers: [Float] = []       // 2 sides * 8 combs * maxCombCap
-    @ObservationIgnored private var maxCombCap: Int = 8192
-    @ObservationIgnored private var combWriteIdx: [Int] = [Int](repeating: 0, count: 16)
-    @ObservationIgnored private var combFilterStore: [Float] = [Float](repeating: 0, count: 16)
-    @ObservationIgnored private var combLengths: [Int] = [Int](repeating: 1600, count: 16)
-    @ObservationIgnored private var combFeedback: [Float] = [Float](repeating: 0.84, count: 16)
-
-    @ObservationIgnored private var apBuffers: [Float] = []         // 2 sides * 4 allpasses * maxAPCap
-    @ObservationIgnored private var maxAPCap: Int = 2048
-    @ObservationIgnored private var apWriteIdx: [Int] = [Int](repeating: 0, count: 8)
-    @ObservationIgnored private var apLengths: [Int] = [Int](repeating: 300, count: 8)
-
-    @ObservationIgnored private var wetScratch: [Float] = []
-    @ObservationIgnored private var wetPtrs: [UnsafeMutablePointer<Float>] = []
-    @ObservationIgnored private var appliedDecay: Double = -1.0
-    @ObservationIgnored private var appliedSize: Double = -1.0
+    @ObservationIgnored private var wetScratchMem: Autorelease.Memory
+    @ObservationIgnored private var wetPtrsMem: Autorelease.Memory
+    @ObservationIgnored private var audioChunkPtrsMem: Autorelease.Memory
+    @ObservationIgnored private var channelCapacity: Int = 8
+    @ObservationIgnored private var scratchFrameCapacity: Int = 4096
     @ObservationIgnored private let resetAtomic = Atomic<Bool>(false)
 
     @ObservationIgnored public private(set) var sampleRate: Double = 48_000.0
@@ -81,11 +70,38 @@ public final class Reverb: EffectProcessor, @unchecked Sendable {
     @ObservationIgnored private var maxFrames: Int = 4096
 
     public init(sampleRate: Double = 48_000.0) {
-        self.sampleRate = max(8_000.0, sampleRate)
-        self.toneEngine = MultiChannelBiquadEngine(stages: 2, sampleRate: sampleRate, maxChannels: 8, maxFrames: 4096)
-        allocateBuffers(sampleRate: self.sampleRate, channels: 8, frames: 4096)
+        let sr = max(8_000.0, sampleRate)
+        self.sampleRate = sr
+
+        let caps = Self.computeCapacities(sampleRate: sr)
+        self.preDelayCap = caps.pdCap
+        self.maxCombCap = caps.combCap
+        self.maxAPCap = caps.apCap
+
+        let initParams = Self.makeCParams(
+            sampleRate: sr,
+            preDelayCap: caps.pdCap,
+            maxCombCap: caps.combCap,
+            maxAPCap: caps.apCap,
+            preDelayMs: 20.0,
+            decaySeconds: 2.4,
+            sizePercent: 78.0,
+            dampingPercent: 32.0,
+            diffusionPercent: 72.0,
+            mixPercent: 22.0
+        )
+        self.paramsMailbox = TripleBufferMailbox(repeating: initParams, count: 1)
+        self.activeParams = initParams
+
+        self.toneEngine = MultiChannelBiquadEngine(stages: 2, sampleRate: sr, maxChannels: 8, maxFrames: 4096)
+        self.preDelayRingMem = Autorelease.Memory(repeating: Float(0), count: 2 * caps.pdCap)
+        self.combRingsMem = Autorelease.Memory(repeating: Float(0), count: 16 * caps.combCap)
+        self.apRingsMem = Autorelease.Memory(repeating: Float(0), count: 8 * caps.apCap)
+        self.wetScratchMem = Autorelease.Memory(repeating: Float(0), count: 8 * 4096)
+        self.wetPtrsMem = Autorelease.Memory(byteCount: 8 * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+        self.audioChunkPtrsMem = Autorelease.Memory(byteCount: 8 * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+        rebuildWetPointers(channels: 8, frames: 4096)
         updateToneFilter()
-        publishSnapshot()
     }
 
     public func resetDefaults() {
@@ -99,68 +115,109 @@ public final class Reverb: EffectProcessor, @unchecked Sendable {
         mixPercent = 22.0
     }
 
-    private func allocateBuffers(sampleRate sr: Double, channels ch: Int, frames fr: Int) {
+    private static func computeCapacities(sampleRate sr: Double) -> (pdCap: Int, combCap: Int, apCap: Int) {
         let scale = sr / 48_000.0
         var pdCap = 8192
-        let pdNeed = max(4096, Int(ceil(sr * 0.20)))
+        let pdNeed = max(4096, Int(ceil(sr * 0.22)))
         while pdCap < pdNeed { pdCap <<= 1 }
-        preDelayMask = pdCap - 1
-        if preDelayRing.count < pdCap {
-            preDelayRing = [Float](repeating: 0, count: pdCap)
-        }
 
         var cCap = 4096
-        let cNeed = Int(ceil(Double(Self.baseCombLengths.max()! + Self.stereoSpreadSamples) * scale * 1.8)) + 64
+        let cNeed = Int(ceil(Double(primeCombLengths.max()!) * scale * 1.8)) + 64
         while cCap < cNeed { cCap <<= 1 }
-        maxCombCap = cCap
-        if combBuffers.count < 16 * cCap {
-            combBuffers = [Float](repeating: 0, count: 16 * cCap)
-        }
 
         var aCap = 1024
-        let aNeed = Int(ceil(Double(Self.baseAllPassLengths.max()! + Self.stereoSpreadSamples) * scale * 1.8)) + 64
+        let aNeed = Int(ceil(Double(primeAllPassLengths.max()!) * scale * 1.8)) + 64
         while aCap < aNeed { aCap <<= 1 }
-        maxAPCap = aCap
-        if apBuffers.count < 8 * aCap {
-            apBuffers = [Float](repeating: 0, count: 8 * aCap)
-        }
 
-        if wetScratch.count < ch * fr {
-            wetScratch = [Float](repeating: 0, count: ch * fr)
+        return (pdCap, cCap, aCap)
+    }
+
+    private func rebuildWetPointers(channels: Int, frames: Int) {
+        let base = wetScratchMem.assumingMemoryBound(to: Float.self)
+        let ptrs = wetPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        for c in 0..<channels {
+            ptrs[c] = base.advanced(by: c * frames)
         }
-        let base = wetScratch.withUnsafeMutableBufferPointer { $0.baseAddress! }
-        wetPtrs = [UnsafeMutablePointer<Float>](repeating: base, count: ch)
-        appliedDecay = -1.0
-        appliedSize = -1.0
+    }
+
+    private static func makeCParams(
+        sampleRate: Double,
+        preDelayCap: Int,
+        maxCombCap: Int,
+        maxAPCap: Int,
+        preDelayMs: Double,
+        decaySeconds: Double,
+        sizePercent: Double,
+        dampingPercent: Double,
+        diffusionPercent: Double,
+        mixPercent: Double
+    ) -> efx_reverb_params_t {
+        let fs = max(8_000.0, sampleRate)
+        let pdMask = preDelayCap - 1
+        let pdSmp = max(1, min(pdMask - 2, Int((max(0.0, min(150.0, preDelayMs)) * 0.001 * fs).rounded())))
+        let sizeNorm = 0.45 + 1.05 * (max(10.0, min(100.0, sizePercent)) * 0.01)
+        let diff = Float(0.20 + 0.52 * (max(0.0, min(100.0, diffusionPercent)) * 0.01))
+        let clampedDecay = max(0.20, min(18.0, decaySeconds))
+
+        // Sample-rate-invariant 1-pole loop damping cutoff: 18 kHz (0%) -> 1.2 kHz (100%)
+        let clampedDamp = max(0.0, min(100.0, dampingPercent))
+        let dampHz = 18_000.0 * pow(1.0 / 15.0, clampedDamp * 0.01)
+        let dampPole = Float(exp(-2.0 * .pi * min(0.42 * fs, dampHz) / fs))
+
+        let srScale = (fs / 48_000.0) * sizeNorm
+        var p = efx_reverb_params_t()
+        p.sample_rate = fs
+        p.pre_delay_samples = Int32(pdSmp)
+        p.damp_pole = dampPole
+        p.diffusion = diff
+        p.mix = Float(max(0.0, min(100.0, mixPercent)) * 0.01)
+
+        withUnsafeMutableBytes(of: &p.target_comb_lengths) { lenBuf in
+            withUnsafeMutableBytes(of: &p.comb_feedback) { fbBuf in
+                let lenPtr = lenBuf.bindMemory(to: Float.self)
+                let fbPtr = fbBuf.bindMemory(to: Float.self)
+                for k in 0..<16 {
+                    let exactIntLen = max(64, min(maxCombCap - 8, Int((Double(primeCombLengths[k]) * srScale).rounded())))
+                    lenPtr[k] = Float(exactIntLen)
+                    // Exact DC RT60 feedback gain: g = 10^(-3 * L / (T60 * fs))
+                    let g = pow(10.0, (-3.0 * Double(exactIntLen)) / max(100.0, clampedDecay * fs))
+                    fbPtr[k] = Float(min(0.992, max(0.05, g)))
+                }
+            }
+        }
+        withUnsafeMutableBytes(of: &p.target_ap_lengths) { apBuf in
+            let apPtr = apBuf.bindMemory(to: Float.self)
+            for k in 0..<8 {
+                let exactIntLen = max(32, min(maxAPCap - 8, Int((Double(primeAllPassLengths[k]) * srScale).rounded())))
+                apPtr[k] = Float(exactIntLen)
+            }
+        }
+        return p
     }
 
     private func updateToneFilter() {
         let fs = max(8_000.0, sampleRate)
-        let hp = Model.Biquad.HPF(ω₀: max(20.0, min(800.0, lowCutHz)) / fs, Q: 0.7071)
-        let air = Model.Biquad.HSF(ω₀: min(0.45, 6_500.0 / fs), Q: 0.7071, dB: max(-15.0, min(9.0, airShelfDB)))
+        let hp = Model.Biquad.HPF(ω₀: max(20.0, min(800.0, lowCutHz)) / fs, Q: 0.7071067811865475)
+        let air = Model.Biquad.HSF(ω₀: min(0.45, 6_500.0 / fs), Q: 0.7071067811865475, dB: max(-15.0, min(9.0, airShelfDB)))
         toneEngine.updateSections([hp, air])
     }
 
     private func publishSnapshot() {
-        let fs = max(8_000.0, sampleRate)
-        let pdSmp = max(1, min(preDelayMask - 2, Int((max(0.0, min(150.0, preDelayMs)) * 0.001 * fs).rounded())))
-        let sizeNorm = 0.45 + 1.05 * (max(10.0, min(100.0, sizePercent)) * 0.01)
-        let diff = Float(0.20 + 0.52 * (max(0.0, min(100.0, diffusionPercent)) * 0.01))
-        let damp = Float(0.05 + 0.75 * (max(0.0, min(100.0, dampingPercent)) * 0.01))
-        let snap = ReverbSnapshot(
-            preDelaySamples: pdSmp,
-            decaySeconds: max(0.20, min(18.0, decaySeconds)),
-            roomSize: sizeNorm,
-            damping: damp,
-            diffusion: diff,
-            stereoWidth: 1.0,
-            mix: Float(max(0.0, min(100.0, mixPercent)) * 0.01)
+        let p = Self.makeCParams(
+            sampleRate: sampleRate,
+            preDelayCap: preDelayCap,
+            maxCombCap: maxCombCap,
+            maxAPCap: maxAPCap,
+            preDelayMs: preDelayMs,
+            decaySeconds: decaySeconds,
+            sizePercent: sizePercent,
+            dampingPercent: dampingPercent,
+            diffusionPercent: diffusionPercent,
+            mixPercent: mixPercent
         )
-        os_unfair_lock_lock(&snapLock)
-        let next = 1 - activeSlot.load(ordering: .acquiring)
-        if next == 0 { snap0 = snap } else { snap1 = snap }
-        activeSlot.store(next, ordering: .releasing)
-        os_unfair_lock_unlock(&snapLock)
+        controlLock.withLock { _ in
+            paramsMailbox.write { $0[0] = p }
+        }
     }
 
     public var parameterDescriptors: [ParameterDescriptor] {
@@ -205,11 +262,46 @@ public final class Reverb: EffectProcessor, @unchecked Sendable {
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
-        self.sampleRate = max(8_000.0, sampleRate)
-        self.maxChannels = max(1, maxChannels)
-        self.maxFrames = max(64, maxFrames)
-        toneEngine.prepare(stages: 2, sampleRate: self.sampleRate, maxChannels: self.maxChannels, maxFrames: self.maxFrames)
-        allocateBuffers(sampleRate: self.sampleRate, channels: self.maxChannels, frames: self.maxFrames)
+        let sr = max(8_000.0, sampleRate)
+        let ch = max(1, maxChannels)
+        let fr = max(64, maxFrames)
+        self.sampleRate = sr
+        self.maxChannels = ch
+        self.maxFrames = fr
+        self.started = false
+
+        toneEngine.prepare(stages: 2, sampleRate: sr, maxChannels: ch, maxFrames: fr)
+
+        let caps = Self.computeCapacities(sampleRate: sr)
+        if caps.pdCap != preDelayCap {
+            preDelayCap = caps.pdCap
+            preDelayRingMem = Autorelease.Memory(repeating: Float(0), count: 2 * preDelayCap)
+        } else {
+            memset(preDelayRingMem.start, 0, preDelayRingMem.count)
+        }
+        if caps.combCap != maxCombCap {
+            maxCombCap = caps.combCap
+            combRingsMem = Autorelease.Memory(repeating: Float(0), count: 16 * maxCombCap)
+        } else {
+            memset(combRingsMem.start, 0, combRingsMem.count)
+        }
+        if caps.apCap != maxAPCap {
+            maxAPCap = caps.apCap
+            apRingsMem = Autorelease.Memory(repeating: Float(0), count: 8 * maxAPCap)
+        } else {
+            memset(apRingsMem.start, 0, apRingsMem.count)
+        }
+
+        if ch > channelCapacity || fr > scratchFrameCapacity {
+            channelCapacity = max(channelCapacity, ch)
+            scratchFrameCapacity = max(scratchFrameCapacity, fr)
+            wetScratchMem = Autorelease.Memory(repeating: Float(0), count: channelCapacity * scratchFrameCapacity)
+            wetPtrsMem = Autorelease.Memory(byteCount: channelCapacity * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+            audioChunkPtrsMem = Autorelease.Memory(byteCount: channelCapacity * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+            rebuildWetPointers(channels: channelCapacity, frames: scratchFrameCapacity)
+        }
+
+        efx_reverb_state_reset(&tankState)
         updateToneFilter()
         publishSnapshot()
     }
@@ -219,153 +311,76 @@ public final class Reverb: EffectProcessor, @unchecked Sendable {
         toneEngine.requestReset()
     }
 
-    private func updateCombGeometryIfNeeded(size: Double, decay: Double) {
-        guard abs(size - appliedSize) > 1.0e-5 || abs(decay - appliedDecay) > 1.0e-5 else { return }
-        appliedSize = size
-        appliedDecay = decay
-        let srScale = (sampleRate / 48_000.0) * size
-        for side in 0..<2 {
-            let spread = side * Self.stereoSpreadSamples
-            for c in 0..<8 {
-                let idx = side * 8 + c
-                let len = max(64, min(maxCombCap - 4, Int((Double(Self.baseCombLengths[c] + spread) * srScale).rounded())))
-                combLengths[idx] = len
-                if combWriteIdx[idx] >= len { combWriteIdx[idx] %= len }
-                // RT60 exact feedback gain: g = 10^(-3 * L / (T60 * fs))
-                let g = pow(10.0, (-3.0 * Double(len)) / max(100.0, decay * sampleRate))
-                combFeedback[idx] = Float(min(0.985, max(0.05, g)))
-            }
-            for a in 0..<4 {
-                let idx = side * 4 + a
-                let len = max(32, min(maxAPCap - 4, Int((Double(Self.baseAllPassLengths[a] + spread) * srScale).rounded())))
-                apLengths[idx] = len
-                if apWriteIdx[idx] >= len { apWriteIdx[idx] %= len }
-            }
-        }
-    }
-
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0, !channels.isEmpty else { return }
+        guard !rtBypass.read(), frameCount > 0, let chBase = channels.baseAddress, !channels.isEmpty else { return }
+
         if resetAtomic.exchange(false, ordering: .acquiringAndReleasing) {
-            preDelayRing.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vclr(p, 1, vDSP_Length($0.count)) } }
-            combBuffers.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vclr(p, 1, vDSP_Length($0.count)) } }
-            apBuffers.withUnsafeMutableBufferPointer { if let p = $0.baseAddress { vDSP_vclr(p, 1, vDSP_Length($0.count)) } }
-            for i in 0..<16 { combFilterStore[i] = 0; combWriteIdx[i] = 0 }
-            for i in 0..<8 { apWriteIdx[i] = 0 }
-            preDelayWrite = 0
+            memset(preDelayRingMem.start, 0, preDelayRingMem.count)
+            memset(combRingsMem.start, 0, combRingsMem.count)
+            memset(apRingsMem.start, 0, apRingsMem.count)
+            efx_reverb_state_reset(&tankState)
+            started = false
+        }
+
+        if !started {
+            activeParams = paramsMailbox.acquireLatest().pointer.pointee
+            started = true
+        } else {
+            let acq = paramsMailbox.acquireLatest()
+            if acq.updated { activeParams = acq.pointer.pointee }
         }
 
         let chCount = min(channels.count, maxChannels)
-        let s = (activeSlot.load(ordering: .acquiring) == 0) ? snap0 : snap1
-        updateCombGeometryIfNeeded(size: s.roomSize, decay: s.decaySeconds)
-
-        let invCh = 1.0 / Float(chCount)
-        let inputAtten: Float = 0.032
-        let damp1 = s.damping
-        let damp2 = 1.0 - damp1
-        let apGain = s.diffusion
-        let dryGain = 1.0 - s.mix
-        let wetGain = s.mix
+        let pdBase = preDelayRingMem.assumingMemoryBound(to: Float.self)
+        let combBase = combRingsMem.assumingMemoryBound(to: Float.self)
+        let apBase = apRingsMem.assumingMemoryBound(to: Float.self)
+        let wetBase = wetScratchMem.assumingMemoryBound(to: Float.self)
+        let wetPtrs = wetPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        let audioPtrs = audioChunkPtrsMem.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+        let dryGain = 1.0 - activeParams.mix
+        let wetGain = activeParams.mix
 
         var offset = 0
-        preDelayRing.withUnsafeMutableBufferPointer { pdBuf in
-            combBuffers.withUnsafeMutableBufferPointer { cBuf in
-                apBuffers.withUnsafeMutableBufferPointer { aBuf in
-                    wetScratch.withUnsafeMutableBufferPointer { wetBuf in
-                        guard let pdBase = pdBuf.baseAddress,
-                              let combBase = cBuf.baseAddress,
-                              let apBase = aBuf.baseAddress,
-                              let wetBase = wetBuf.baseAddress else { return }
-
-                        while offset < frameCount {
-                            let chunk = min(maxFrames, frameCount - offset)
-                            for i in 0..<chunk {
-                                var monoIn: Float = 0.0
-                                for ch in 0..<chCount {
-                                    monoIn += channels[ch][offset + i]
-                                }
-                                monoIn *= (invCh * inputAtten)
-
-                                pdBase[preDelayWrite] = monoIn
-                                let pdRead = (preDelayWrite - s.preDelaySamples) & preDelayMask
-                                let tankIn = pdBase[pdRead]
-                                preDelayWrite = (preDelayWrite + 1) & preDelayMask
-
-                                var outSide0: Float = 0.0
-                                var outSide1: Float = 0.0
-
-                                // 8 Parallel damped feedback comb filters per stereo side
-                                for c in 0..<8 {
-                                    let idx0 = c
-                                    let line0 = combBase.advanced(by: idx0 * maxCombCap)
-                                    let w0 = combWriteIdx[idx0]
-                                    let y0 = line0[w0]
-                                    let fs0 = y0 * damp2 + combFilterStore[idx0] * damp1
-                                    combFilterStore[idx0] = fs0
-                                    line0[w0] = tankIn + fs0 * combFeedback[idx0]
-                                    combWriteIdx[idx0] = (w0 + 1 >= combLengths[idx0]) ? 0 : (w0 + 1)
-                                    outSide0 += y0
-
-                                    let idx1 = 8 + c
-                                    let line1 = combBase.advanced(by: idx1 * maxCombCap)
-                                    let w1 = combWriteIdx[idx1]
-                                    let y1 = line1[w1]
-                                    let fs1 = y1 * damp2 + combFilterStore[idx1] * damp1
-                                    combFilterStore[idx1] = fs1
-                                    line1[w1] = tankIn + fs1 * combFeedback[idx1]
-                                    combWriteIdx[idx1] = (w1 + 1 >= combLengths[idx1]) ? 0 : (w1 + 1)
-                                    outSide1 += y1
-                                }
-
-                                // 4 Series Schroeder diffusing all-pass stages per stereo side
-                                for a in 0..<4 {
-                                    let idx0 = a
-                                    let ap0 = apBase.advanced(by: idx0 * maxAPCap)
-                                    let w0 = apWriteIdx[idx0]
-                                    let bufOut0 = ap0[w0]
-                                    let v0 = outSide0
-                                    outSide0 = -v0 + bufOut0
-                                    ap0[w0] = v0 + bufOut0 * apGain
-                                    apWriteIdx[idx0] = (w0 + 1 >= apLengths[idx0]) ? 0 : (w0 + 1)
-
-                                    let idx1 = 4 + a
-                                    let ap1 = apBase.advanced(by: idx1 * maxAPCap)
-                                    let w1 = apWriteIdx[idx1]
-                                    let bufOut1 = ap1[w1]
-                                    let v1 = outSide1
-                                    outSide1 = -v1 + bufOut1
-                                    ap1[w1] = v1 + bufOut1 * apGain
-                                    apWriteIdx[idx1] = (w1 + 1 >= apLengths[idx1]) ? 0 : (w1 + 1)
-                                }
-
-                                for ch in 0..<chCount {
-                                    wetBase[ch * maxFrames + i] = (ch % 2 == 0) ? outSide0 : outSide1
-                                }
-                            }
-
-                            for ch in 0..<chCount {
-                                wetPtrs[ch] = wetBase.advanced(by: ch * maxFrames)
-                            }
-                            wetPtrs.withUnsafeBufferPointer { wetSlice in
-                                toneEngine.process(
-                                    channels: UnsafeBufferPointer(start: wetSlice.baseAddress, count: chCount),
-                                    frameCount: chunk
-                                )
-                            }
-
-                            for ch in 0..<chCount {
-                                let dst = channels[ch].advanced(by: offset)
-                                let wetCh = wetBase.advanced(by: ch * maxFrames)
-                                for i in 0..<chunk {
-                                    dst[i] = dryGain * dst[i] + wetGain * wetCh[i]
-                                }
-                            }
-
-                            offset += chunk
-                        }
-                    }
-                }
+        while offset < frameCount {
+            let chunk = min(scratchFrameCapacity, frameCount - offset)
+            for ch in 0..<chCount {
+                audioPtrs[ch] = chBase[ch].advanced(by: offset)
             }
+
+            withUnsafePointer(to: &activeParams) { pPtr in
+                efx_reverb_tank_f32(
+                    &tankState,
+                    pdBase,
+                    Int32(preDelayCap),
+                    combBase,
+                    Int32(maxCombCap),
+                    apBase,
+                    Int32(maxAPCap),
+                    pPtr,
+                    UnsafePointer(audioPtrs),
+                    wetBase,
+                    Int32(scratchFrameCapacity),
+                    Int32(chCount),
+                    Int32(chunk)
+                )
+            }
+
+            toneEngine.process(
+                channels: UnsafeBufferPointer(start: wetPtrs, count: chCount),
+                frameCount: chunk
+            )
+
+            efx_wet_dry_mix_f32(
+                UnsafePointer(audioPtrs),
+                UnsafePointer(wetBase),
+                Int32(scratchFrameCapacity),
+                Int32(chCount),
+                Int32(chunk),
+                dryGain,
+                wetGain
+            )
+
+            offset += chunk
         }
     }
 }

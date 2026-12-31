@@ -1,91 +1,84 @@
-import Accelerate
-import FSP
-import KSP
-import Synchronization
-import os
+//
+//  EQFilterBank.swift
+//  AUv3.EQ — Active-Channel-Only C11 `Float64` Biquad Cascade (`MUCE.Auxiliary.TripleBufferMailbox`, `/ a0` Last)
+//
 
-/// One KSP cascade per channel, sharing [stage][coefficient][frame] rows.
-/// Only the render thread owns bank state, scratch space and trim. Writers serialize
-/// changes to the inactive slot. Construct during preparation, with rendering stopped.
+import Auxiliary
+import Effector
+import EffectorKernels
+import FSP
+import Synchronization
+
+/// Lock-free multi-channel `Float64` Direct-Form I EQ cascade.
+/// - Processes strictly `0..<activeChannels` (zero wasted CPU on unused channels).
+/// - Stores one `efx_biquad_coeff_t` per stage (`48 B × stages`, zero 128-frame broadcast).
+/// - Divides by `a0` strictly last in C11 (`y0 = (...) / a0`).
 final class EQFilterBank: @unchecked Sendable {
-    private let bank: UnsafeMutablePointer<biquad_filterbank_t>
     private let stages: Int
     private let capacity: Int
-    private let frames: Int
-    private let samples: UnsafeMutablePointer<Double>
-    private let coefficients: UnsafeMutablePointer<Double>
+    private let sampleRate: Double
+    private let trimFrames: Int32
 
-    // Bit 0 owns the current render slot. Bit 1 publishes the opposite slot.
-    private static let slotMask = 1
-    private static let pending = 2
-    private let publication = Atomic<Int>(0)
-    private let writers = OSAllocatedUnfairLock()
+    private let controlLock = Mutex<Void>(())
+    private let mailbox: TripleBufferMailbox<efx_biquad_coeff_t>
+    private let statesMem: Autorelease.Memory
+    private let activeCoeffsMem: Autorelease.Memory
     private let resetRequested = Atomic<Bool>(false)
 
-    // Only the existing output trim is ramped. Band changes have no internal ramp.
-    private let trimFrames: Int
-    private var trim: Float = 1
-    private var target: Float = 1
-    private var remaining = 0
+    private var trim: Float = 1.0
+    private var target: Float = 1.0
+    private var remaining: Int32 = 0
     private var started = false
+    package private(set) var lastActiveChannelCount: Int = 0
 
     init(stages: Int, sampleRate: Double, maxChannels: Int = 8, maxFrames: Int = 128) {
-        self.stages = max(1, stages)
-        capacity = max(1, maxChannels)
-        // KSP reads six Double rows per stage. Bound their footprint for large offline renders.
-        frames = max(1, min(128, maxFrames))
-        bank = biquad_filter_create(self.stages, capacity)
-        samples = .allocate(capacity: capacity * frames)
-        coefficients = .allocate(capacity: 2 * self.stages * 6 * frames)
-        coefficients.initialize(repeating: 0, count: 2 * self.stages * 6 * frames)
-        trimFrames = max(1, Int((sampleRate * 0.005).rounded()))
-        write([], slot: 0)
-    }
+        let s = max(1, stages)
+        let ch = max(1, maxChannels)
+        let sr = max(8_000.0, sampleRate)
+        self.stages = s
+        self.capacity = ch
+        self.sampleRate = sr
+        self.trimFrames = Int32(max(1, Int((sr * 0.005).rounded())))
 
-    deinit {
-        biquad_filter_destroy(bank)
-        samples.deallocate()
-        coefficients.deallocate()
-    }
-
-    private func write(_ sections: [Model.Biquad], slot: Int) {
-        for stage in 0..<stages {
-            let rows = coefficients + (slot * stages + stage) * 6 * frames
-            var b = SIMD3<Double>(1, 0, 0)
-            var a = b
-            if stage < sections.count {
-                let section = sections[stage]
-                // A flat section must pass through even if the previous filter has a tail.
-                if section.b != section.a {
-                    b = section.b
-                    a = section.a
-                }
-            }
-            for i in 0..<3 {
-                (rows + i * frames).update(repeating: b[i], count: frames)
-                (rows + (i + 3) * frames).update(repeating: a[i], count: frames)
-            }
-        }
+        let idCoeff = identityKernelBiquad()
+        self.mailbox = TripleBufferMailbox(repeating: idCoeff, count: s)
+        self.statesMem = Autorelease.Memory(repeating: efx_biquad_df1_t(), count: ch * s)
+        self.activeCoeffsMem = Autorelease.Memory(repeating: idCoeff, count: s)
+        let _ = maxFrames
     }
 
     func updateSections(_ sections: [Model.Biquad]) {
-        writers.withLock {
-            // Withdraw any unconsumed snapshot before reusing its storage.
-            let old = publication.bitwiseAnd(Self.slotMask, ordering: .acquiringAndReleasing).oldValue
-            let current = old & Self.slotMask
-            write(sections, slot: 1 - current)
-            publication.store(current | Self.pending, ordering: .releasing)
+        controlLock.withLock { _ in
+            let sCount = stages
+            mailbox.write { dst in
+                for st in 0..<sCount {
+                    dst[st] = st < sections.count ? makeKernelBiquad(sections[st], canonicalFlat: true) : identityKernelBiquad()
+                }
+            }
         }
     }
 
-    private func renderRows() -> UnsafePointer<Double> {
-        let state = publication.load(ordering: .acquiring)
-        var slot = state & Self.slotMask
-        if state & Self.pending != 0,
-           publication.compareExchange(expected: state, desired: 1 - slot, ordering: .acquiringAndReleasing).exchanged {
-            slot = 1 - slot
+    /// Render-thread-only direct coefficient update (used by lock-free `applyAUParameterFast`).
+    @inline(__always)
+    func setActiveSectionRT(at stage: Int, _ section: Model.Biquad) {
+        guard stage >= 0 && stage < stages else { return }
+        let activeCoeffs = activeCoeffsMem.assumingMemoryBound(to: efx_biquad_coeff_t.self)
+        activeCoeffs[stage] = makeKernelBiquad(section, canonicalFlat: true)
+    }
+
+    /// Ensure RT `activeCoeffsMem` has consumed any pending UI `TripleBufferMailbox` snapshot before applying RT overrides.
+    @inline(__always)
+    func syncMailboxToActiveRT() {
+        let activeCoeffs = activeCoeffsMem.assumingMemoryBound(to: efx_biquad_coeff_t.self)
+        if !started {
+            let ptr = mailbox.acquireLatest().pointer
+            activeCoeffs.update(from: ptr, count: stages)
+        } else {
+            let acq = mailbox.acquireLatest()
+            if acq.updated {
+                activeCoeffs.update(from: acq.pointer, count: stages)
+            }
         }
-        return UnsafePointer(coefficients + slot * stages * 6 * frames)
     }
 
     func requestReset() {
@@ -94,14 +87,22 @@ final class EQFilterBank: @unchecked Sendable {
 
     func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int, outputGainLinear: Float) {
         let count = min(channels.count, capacity)
-        guard count > 0, frameCount > 0 else { return }
+        guard count > 0, frameCount > 0, let chBase = channels.baseAddress else { return }
+        lastActiveChannelCount = count
+
+        let states = statesMem.assumingMemoryBound(to: efx_biquad_df1_t.self)
+        let activeCoeffs = activeCoeffsMem.assumingMemoryBound(to: efx_biquad_coeff_t.self)
+
         if resetRequested.exchange(false, ordering: .acquiringAndReleasing) {
-            biquad_filter_reset(bank)
+            efx_biquad_states_reset(states, Int32(capacity * stages))
             started = false
         }
+
+        syncMailboxToActiveRT()
+
         if !started {
             trim = outputGainLinear
-            target = trim
+            target = outputGainLinear
             remaining = 0
             started = true
         } else if outputGainLinear != target {
@@ -109,39 +110,17 @@ final class EQFilterBank: @unchecked Sendable {
             remaining = trimFrames
         }
 
-        let rows = renderRows()
-        let stride = 6 * frames
-        var offset = 0
-        while offset < frameCount {
-            var n = min(frames, frameCount - offset)
-            if remaining > 0 { n = min(n, remaining) }
-            let length = vDSP_Length(n)
-            for ch in 0..<count {
-                vDSP_vspdp(channels[ch] + offset, 1, samples + ch * frames, 1, length)
-            }
-            for ch in count..<capacity {
-                vDSP_vclrD(samples + ch * frames, 1, length)
-            }
-            biquad_filter_active(bank, rows, stride, rows + frames, stride, rows + 2 * frames, stride,
-                                 rows + 3 * frames, stride, rows + 4 * frames, stride, rows + 5 * frames, stride,
-                                 samples, frames, samples, frames, n)
-
-            var slope = remaining > 0 ? (target - trim) / Float(remaining) : 0
-            for ch in 0..<count {
-                let out = channels[ch] + offset
-                vDSP_vdpsp(samples + ch * frames, 1, out, 1, length)
-                var gain = trim
-                if remaining > 0 {
-                    vDSP_vrampmul(out, 1, &gain, &slope, out, 1, length)
-                } else if gain != 1 {
-                    vDSP_vsmul(out, 1, &gain, out, 1, length)
-                }
-            }
-            if remaining > 0 {
-                remaining -= n
-                trim = remaining == 0 ? target : trim + slope * Float(n)
-            }
-            offset += n
-        }
+        efx_biquad_cascade_process_f32(
+            states,
+            Int32(capacity),
+            Int32(stages),
+            UnsafePointer(activeCoeffs),
+            chBase,
+            Int32(count),
+            Int32(frameCount),
+            &trim,
+            target,
+            &remaining
+        )
     }
 }

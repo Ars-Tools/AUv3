@@ -61,7 +61,7 @@ public struct GraphicEQView: View {
                             ),
                             range: -15.0...15.0,
                             defaultValue: 0.0,
-                            valueString: String(format: "%+.1f", eq.bandGainsDB[idx]),
+                            valueString: String(format: "%+.1f dB", eq.bandGainsDB[idx]),
                             accentRole: .secondary,
                             size: 28
                         )

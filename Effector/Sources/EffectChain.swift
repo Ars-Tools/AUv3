@@ -1,12 +1,13 @@
 //
 //  EffectChain.swift
-//  AUv3.Effector — Real-Time Multi-Slot Insert Effect Chain & Theme-Adaptive Header Controls
+//  AUv3.Effector — Lock-Free `MUTE.DSP.Kernel` Multi-Slot Insert Effect Chain & Header Controls
 //
 
-import Accelerate
 import AudioToolbox
+import Auxiliary
 import Controls
 import CoreAudio
+import DSP
 import Foundation
 import Observation
 import Panels
@@ -14,51 +15,117 @@ import Style
 import SwiftUI
 import Synchronization
 
-/// Ordered multi-slot insert chain injectable directly into any Swift `AUAudioUnit` render path.
+/// Immutable compiled `MUTE.DSP.Kernel<Float32>` + `DSP.Workspace` topology swapped lock-free onto RT.
+private final class CompiledChainTopology: @unchecked Sendable {
+    let kernelsByChannelCount: [DSP.Kernel<Float32>]
+    let workspace: DSP.Workspace
+    let chunkCapacity: Int
+
+    init(effects: [any EffectProcessor], sampleRate: Double, maxChannels: Int, maxFrames: Int) {
+        let safeSR = max(8_000.0, sampleRate)
+        let safeCh = max(1, maxChannels)
+        let safeCap = max(64, maxFrames)
+        self.chunkCapacity = safeCap
+
+        if effects.isEmpty {
+            self.kernelsByChannelCount = []
+            self.workspace = DSP.Workspace(byteCount: 0)
+            return
+        }
+
+        var built: [DSP.Kernel<Float32>] = []
+        built.reserveCapacity(safeCh)
+        var maxWS = 0
+
+        for ch in 1...safeCh {
+            var stream = AnyStream(DSP.input(Float32.self, count: ch))
+            for fx in effects {
+                stream = AnyStream(stream.injectingPrepared(fx, preparedCapacity: safeCap))
+            }
+            if let k = try? stream(sampleRate: safeSR, capacity: safeCap) {
+                maxWS = max(maxWS, k.workspaceByteCount)
+                built.append(k)
+            }
+        }
+
+        self.kernelsByChannelCount = built
+        self.workspace = DSP.Workspace(byteCount: maxWS)
+    }
+}
+
+/// Ordered multi-slot insert chain backed by lock-free `MUTE.DSP.Kernel<Float32>` + `MUCE.Auxiliary.ScalarMailbox`.
+/// Structural edits (`prepare`, `append`, `setEffects`) compile off-RT and swap atomically with zero dry dropouts.
 @Observable
 public final class EffectChain: @unchecked Sendable {
     public var isBypassed: Bool = false {
-        didSet { bypassAtomic.store(isBypassed, ordering: .releasing) }
+        didSet { bypassMailbox.write(isBypassed) }
     }
 
     public private(set) var effects: [any EffectProcessor] = []
 
-    @ObservationIgnored private let bypassAtomic = Atomic<Bool>(false)
-    @ObservationIgnored private var chainLock = os_unfair_lock_s()
-    @ObservationIgnored private var renderSnapshot: [any EffectProcessor] = []
+    @ObservationIgnored private let bypassMailbox = ScalarMailbox<Bool>(false)
+    @ObservationIgnored private let topologyMailbox = ScalarMailbox<UInt>(0)
+    @ObservationIgnored private let controlLock = Mutex<[CompiledChainTopology]>([])
+    @ObservationIgnored private let desiredResetEpoch = Atomic<UInt64>(0)
+    @ObservationIgnored private var appliedResetEpoch: UInt64 = 0
     @ObservationIgnored private var sampleRate: Double = 48_000.0
     @ObservationIgnored private var maxChannels: Int = 2
     @ObservationIgnored private var maxFrames: Int = 1024
 
     public init(effects: [any EffectProcessor] = []) {
         self.effects = effects
-        self.renderSnapshot = effects
-    }
-
-    public func prepare(sampleRate: Double, maxChannels: Int = 2, maxFrames: Int = 1024) {
-        self.sampleRate = sampleRate
-        self.maxChannels = maxChannels
-        self.maxFrames = maxFrames
         for fx in effects {
             fx.prepare(sampleRate: sampleRate, maxChannels: maxChannels, maxFrames: maxFrames)
         }
-        os_unfair_lock_lock(&chainLock)
-        renderSnapshot = effects
-        os_unfair_lock_unlock(&chainLock)
+        publishTopology(effects: effects)
+    }
+
+    deinit {
+        let raw = topologyMailbox.read()
+        if raw != 0, let ptr = UnsafeMutableRawPointer(bitPattern: raw) {
+            Unmanaged<CompiledChainTopology>.fromOpaque(ptr).release()
+        }
+    }
+
+    private func publishTopology(effects snapshotEffects: [any EffectProcessor]) {
+        let compiled = CompiledChainTopology(
+            effects: snapshotEffects,
+            sampleRate: sampleRate,
+            maxChannels: maxChannels,
+            maxFrames: maxFrames
+        )
+        let retainedPtr = UInt(bitPattern: Unmanaged.passRetained(compiled).toOpaque())
+        controlLock.withLock { retired in
+            let prevRaw = topologyMailbox.read()
+            topologyMailbox.write(retainedPtr)
+            if prevRaw != 0, let ptr = UnsafeMutableRawPointer(bitPattern: prevRaw) {
+                let prevObj = Unmanaged<CompiledChainTopology>.fromOpaque(ptr).takeRetainedValue()
+                retired.append(prevObj)
+                if retired.count > 8 {
+                    retired.removeFirst(retired.count - 8)
+                }
+            }
+        }
+    }
+
+    public func prepare(sampleRate: Double, maxChannels: Int = 2, maxFrames: Int = 1024) {
+        self.sampleRate = max(8_000.0, sampleRate)
+        self.maxChannels = max(1, maxChannels)
+        self.maxFrames = max(64, maxFrames)
+        for fx in effects {
+            fx.prepare(sampleRate: self.sampleRate, maxChannels: self.maxChannels, maxFrames: self.maxFrames)
+        }
+        publishTopology(effects: effects)
     }
 
     public func reset() {
-        for fx in effects {
-            fx.reset()
-        }
+        _ = desiredResetEpoch.wrappingAdd(1, ordering: .releasing)
     }
 
     public func append(_ effect: any EffectProcessor) {
         effect.prepare(sampleRate: sampleRate, maxChannels: maxChannels, maxFrames: maxFrames)
         effects.append(effect)
-        os_unfair_lock_lock(&chainLock)
-        renderSnapshot = effects
-        os_unfair_lock_unlock(&chainLock)
+        publishTopology(effects: effects)
     }
 
     public func setEffects(_ newEffects: [any EffectProcessor]) {
@@ -66,24 +133,58 @@ public final class EffectChain: @unchecked Sendable {
             fx.prepare(sampleRate: sampleRate, maxChannels: maxChannels, maxFrames: maxFrames)
         }
         effects = newEffects
-        os_unfair_lock_lock(&chainLock)
-        renderSnapshot = newEffects
-        os_unfair_lock_unlock(&chainLock)
+        publishTopology(effects: newEffects)
     }
 
-    /// Real-time audio thread processing (`1..N` channels). Uses non-blocking `os_unfair_lock_trylock`
-    /// so structural chain edits on the UI thread can never stall the audio callback.
-    public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0, !channels.isEmpty else { return }
-        guard os_unfair_lock_trylock(&chainLock) else { return }
-        let count = renderSnapshot.count
-        for i in 0..<count {
-            let fx = renderSnapshot[i]
-            if !fx.isBypassed {
-                fx.process(channels: channels, frameCount: frameCount)
-            }
+    /// Compose the chain's current effects onto any `MUTE.DSP.Stream`.
+    public func stream<S: DSP.Stream>(from source: S) -> AnyStream<S.Element> {
+        var acc = AnyStream(source)
+        for fx in effects {
+            acc = AnyStream(acc.injecting(fx))
         }
-        os_unfair_lock_unlock(&chainLock)
+        return acc
+    }
+
+    /// Wait-free real-time audio thread processing (`1..N` channels): zero locks, zero ARC, zero dry dropouts.
+    public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
+        guard !bypassMailbox.read(), frameCount > 0, let base = channels.baseAddress, !channels.isEmpty else { return }
+        let raw = topologyMailbox.read()
+        guard raw != 0, let ptr = UnsafeMutableRawPointer(bitPattern: raw) else { return }
+
+        let topo = Unmanaged<CompiledChainTopology>.fromOpaque(ptr).takeUnretainedValue()
+        guard !topo.kernelsByChannelCount.isEmpty else { return }
+
+        let chCount = min(channels.count, topo.kernelsByChannelCount.count)
+        let kernel = topo.kernelsByChannelCount[chCount - 1]
+
+        let reqEpoch = desiredResetEpoch.load(ordering: .acquiring)
+        var flags: RenderFlags = []
+        if reqEpoch != appliedResetEpoch {
+            appliedResetEpoch = reqEpoch
+            flags.insert(.reset)
+        }
+
+        var offset = 0
+        while offset < frameCount {
+            let chunk = min(topo.chunkCapacity, frameCount - offset)
+            let outPlanes = PlanarMutableBuffer<Float32>.planes(
+                pointers: base,
+                channelCount: chCount,
+                frameCount: chunk,
+                frameOffset: offset
+            )
+            let inPlanes = PlanarBuffer<Float32>(outPlanes)
+            kernel(
+                sampleTime: Int64(offset),
+                frameCount: chunk,
+                flags: flags,
+                inputs: inPlanes,
+                workspace: topo.workspace,
+                into: outPlanes
+            )
+            flags.remove(.reset)
+            offset += chunk
+        }
     }
 
     public func processStereo(
@@ -91,7 +192,7 @@ public final class EffectChain: @unchecked Sendable {
         right: UnsafeMutablePointer<Float>,
         frameCount: Int
     ) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0 else { return }
+        guard !bypassMailbox.read(), frameCount > 0 else { return }
         withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Float>.self, capacity: 2) { ptrs in
             ptrs[0] = left
             ptrs[1] = right
@@ -100,7 +201,7 @@ public final class EffectChain: @unchecked Sendable {
     }
 
     public func process(audioBufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
-        guard !bypassAtomic.load(ordering: .acquiring), frameCount > 0 else { return }
+        guard !bypassMailbox.read(), frameCount > 0 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
         let maxCh = abl.count
         guard maxCh > 0 else { return }

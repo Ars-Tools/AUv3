@@ -194,6 +194,7 @@ public struct MicrophoneMove: Sendable {
 
 public struct MicrophoneHandles: View {
     static let dragMinimumDistance: CGFloat = 5
+    static let minimumHitTargetSize: CGFloat = 44
 
     @Environment(\.instrumentTheme) private var theme
     private let microphones: [SIMD3<Double>]
@@ -373,7 +374,7 @@ public struct MicrophoneHandles: View {
                         .fill(color)
                         .frame(width: 6, height: 6)
                 }
-                .frame(width: 30, height: 30)
+                .frame(width: Self.minimumHitTargetSize, height: Self.minimumHitTargetSize)
                 .contentShape(Circle())
                 .gesture(micDrag(index, projection: projection, plane: plane))
                 .onTapGesture { inspect(index) }

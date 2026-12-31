@@ -1,18 +1,44 @@
 //
 //  EffectProtocol.swift
-//  AUv3.Effector — Shared Real-Time AUv3 Signal-Path Injection & Arbitrary Parameter Assignment Core
+//  AUv3.Effector — Shared Real-Time AUv3 Signal-Path Injection, `@PipeBuilder` Stage & Parameter Core
 //
 
 @_exported import ASP
 import AudioToolbox
+import Auxiliary
 import CoreAudio
 import CoreMedia
 import DSP
+package import EffectorKernels
+import FSP
 import Foundation
 @_exported import Signal
 import Style
 
 extension ASP.AUParameterSlot: @retroactive Style.ParameterSlot {}
+
+// MARK: - Package-Internal Unnormalized Biquad Conversion (`MUTE.FSP` -> `EffectorKernels`)
+
+@inline(__always)
+package func makeKernelBiquad(_ section: Model.Biquad, canonicalFlat: Bool = true) -> efx_biquad_coeff_t {
+    if canonicalFlat && section.b == section.a {
+        return efx_biquad_coeff_t(b0: 1.0, b1: 0.0, b2: 0.0, a0: 1.0, a1: 0.0, a2: 0.0)
+    }
+    let a0 = section.a.x != 0.0 ? section.a.x : 1.0
+    return efx_biquad_coeff_t(
+        b0: section.b.x,
+        b1: section.b.y,
+        b2: section.b.z,
+        a0: a0,
+        a1: section.a.y,
+        a2: section.a.z
+    )
+}
+
+@inline(__always)
+package func identityKernelBiquad() -> efx_biquad_coeff_t {
+    efx_biquad_coeff_t(b0: 1.0, b1: 0.0, b2: 0.0, a0: 1.0, a1: 0.0, a2: 0.0)
+}
 
 // MARK: - MIDI-Agnostic Parameter Descriptor & Source Binding
 
@@ -89,7 +115,7 @@ public protocol EffectProcessor: AnyObject, Sendable {
     func parameterValue(for id: String) -> Double
     func setParameterValue(_ value: Double, for id: String)
 
-    /// Pre-allocate all `vDSP_biquadmD` setups, delay lines, and scratch buffers off the audio thread.
+    /// Pre-allocate all filter states, delay lines, and scratch buffers off the audio thread.
     func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int)
 
     /// Clear filter & delay histories without reallocating.
@@ -216,17 +242,131 @@ public extension EffectProcessor {
             self?.setParameterValue(newValue, for: parameterID)
         }
     }
+
+    /// Compose this effector directly onto any `MUTE.DSP.Stream`.
+    func stream<S: DSP.Stream>(from source: S) -> Inject.StatefulNe<S> {
+        source.injecting(self)
+    }
+
+    /// Wrap this effector as a `MUTE.DSP.PipeStage` (`AnyStream<Element> -> AnyStream<Element>`) for `@PipeBuilder` `Pipe` chains.
+    func pipeStage<Element: RealElement>(as _: Element.Type = Float32.self) -> EffectStage<Element> {
+        EffectStage(as: Element.self, self)
+    }
 }
 
-// MARK: - `MUTE.DSP.Stream` Bridge Injection
+// MARK: - Declarative `@PipeBuilder` Stage & `MUTE.DSP.Stream` Injection
+
+/// First-class `MUTE.DSP.PipeStage` wrapper enabling declarative `@PipeBuilder` `Pipe` chains of any `AUv3` effector
+/// without nested generic type explosion (`Pipe(AnyStream(DSP.input(Float32.self, count: 2))) { EffectStage(eq); EffectStage(comp) }`).
+public struct EffectStage<Element: RealElement>: DSP.PipeStage {
+    public typealias Input = AnyStream<Element>
+    public typealias Output = AnyStream<Element>
+    private let injectClosure: @Sendable (AnyStream<Element>) -> AnyStream<Element>
+
+    public init<E: EffectProcessor>(as _: Element.Type = Element.self, _ effector: E) {
+        self.injectClosure = { AnyStream($0.injecting(effector)) }
+    }
+
+    public init<E: EffectProcessor>(as _: Element.Type = Element.self, _ makeEffector: @escaping @Sendable () -> E) {
+        self.injectClosure = { AnyStream($0.injecting(makeEffector)) }
+    }
+
+    public init<E: EffectProcessor>(_ effector: E) where Element == Float32 {
+        self.injectClosure = { AnyStream($0.injecting(effector)) }
+    }
+
+    public init<E: EffectProcessor>(_ makeEffector: @escaping @Sendable () -> E) where Element == Float32 {
+        self.injectClosure = { AnyStream($0.injecting(makeEffector)) }
+    }
+
+    public func apply(to input: AnyStream<Element>) -> AnyStream<Element> {
+        injectClosure(input)
+    }
+}
 
 @inline(__always)
-private func alignEffectorWorkspace64(_ bytes: Int) -> Int {
+package func alignEffectorWorkspace64(_ bytes: Int) -> Int {
     (max(0, bytes) + 63) & ~63
 }
 
+package extension DSP.Stream {
+    /// Internal zero-copy stage injection for an already-prepared `EffectProcessor` (used by `EffectChain` & `MicrophoneStrip`).
+    func injectingPrepared(_ fx: any EffectProcessor, preparedCapacity: Int) -> Inject.StatefulNe<Self> {
+        let safeCap = max(1, preparedCapacity)
+        return DSP.inject(self, makeKernelStage: { _, capacity, channelCount in
+            let safeCh = max(1, channelCount)
+            let chunkCap = max(1, min(safeCap, capacity))
+            let ptrBytes = alignEffectorWorkspace64(safeCh * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
+            let isFloat32 = (Element.self == Float32.self)
+            let sampleBytes = isFloat32 ? 0 : alignEffectorWorkspace64(safeCh * chunkCap * MemoryLayout<Float>.stride)
+            let totalWorkspace = ptrBytes + sampleBytes
+
+            let proc: @Sendable (RenderContext<Element>, PlanarMutableBuffer<Element>) -> Void = { ctx, out in
+                if ctx.flags.contains(.reset) || ctx.flags.contains(.bypassed) {
+                    fx.reset()
+                    if ctx.flags.contains(.bypassed) { return }
+                }
+                let totalFrames = min(ctx.frameCount, out.frameCount)
+                let chCount = min(channelCount, out.channelCount)
+                guard totalFrames > 0, chCount > 0, let ws = ctx.workspace else { return }
+
+                let ptrTable = ws.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
+
+                if isFloat32 {
+                    var offset = 0
+                    while offset < totalFrames {
+                        let chunk = min(chunkCap, totalFrames - offset)
+                        for ch in 0..<chCount {
+                            ptrTable[ch] = UnsafeMutableRawPointer(out.channelPointer(ch).advanced(by: offset))
+                                .assumingMemoryBound(to: Float.self)
+                        }
+                        fx.process(
+                            channels: UnsafeBufferPointer(start: ptrTable, count: chCount),
+                            frameCount: chunk
+                        )
+                        offset += chunk
+                    }
+                } else {
+                    let f32Base = ws.advanced(by: ptrBytes).assumingMemoryBound(to: Float32.self)
+                    var offset = 0
+                    while offset < totalFrames {
+                        let chunk = min(chunkCap, totalFrames - offset)
+                        for ch in 0..<chCount {
+                            let dst32 = f32Base.advanced(by: ch * chunkCap)
+                            ptrTable[ch] = dst32
+                            Element.Copy(
+                                x: UnsafePointer(out.channelPointer(ch).advanced(by: offset)),
+                                inc: 1,
+                                y: dst32,
+                                inc: 1,
+                                length: chunk
+                            )
+                        }
+                        fx.process(
+                            channels: UnsafeBufferPointer(start: ptrTable, count: chCount),
+                            frameCount: chunk
+                        )
+                        for ch in 0..<chCount {
+                            let src32 = f32Base.advanced(by: ch * chunkCap)
+                            Element.Copy(
+                                x: UnsafePointer(src32),
+                                inc: 1,
+                                y: out.channelPointer(ch).advanced(by: offset),
+                                inc: 1,
+                                length: chunk
+                            )
+                        }
+                        offset += chunk
+                    }
+                }
+            }
+            return (workspaceByteCount: totalWorkspace, process: proc)
+        })
+    }
+}
+
 public extension DSP.Stream {
-    /// Inject an isolated per-`Kernel` `EffectProcessor` stage into a `MUTE.DSP.Stream` (`Float32` zero-copy or `Float64` `vDSP` scratch).
+    /// Inject an isolated per-`Kernel` `EffectProcessor` stage into a `MUTE.DSP.Stream` (`Float32` zero-copy or `Float64` `AltVec` scratch).
     func injecting<E: EffectProcessor>(
         _ makeEffector: @escaping @Sendable () -> E
     ) -> Inject.StatefulNe<Self> {
@@ -248,7 +388,7 @@ public extension DSP.Stream {
                 }
                 let totalFrames = min(ctx.frameCount, out.frameCount)
                 let chCount = min(channelCount, out.channelCount)
-                guard !fx.isBypassed, totalFrames > 0, chCount > 0, let ws = ctx.workspace else { return }
+                guard totalFrames > 0, chCount > 0, let ws = ctx.workspace else { return }
 
                 let ptrTable = ws.assumingMemoryBound(to: UnsafeMutablePointer<Float>.self)
 
