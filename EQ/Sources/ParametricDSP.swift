@@ -110,29 +110,62 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
     public let effectID = "eq.parametric"
     public let effectName = "Parametric EQ"
 
-    public var isBypassed: Bool = false {
-        didSet { rtBypass.write(isBypassed) }
-    }
-
-    public var bands: [ParametricBand] {
-        didSet {
-            guard !isSyncingFromRT else { return }
-            syncBandsToRTAndEngine()
+    public var isBypassed: Bool {
+        get {
+            access(keyPath: \.isBypassed)
+            return rtBypass.read()
+        }
+        set {
+            guard rtBypass.read() != newValue else { return }
+            withMutation(keyPath: \.isBypassed) {
+                rtBypass.write(newValue)
+            }
         }
     }
 
-    public var outputGainDB: Double = 0.0 {
-        didSet {
-            guard !isSyncingFromRT else { return }
-            let clamped = max(-24.0, min(24.0, outputGainDB))
-            if clamped != outputGainDB { outputGainDB = clamped; return }
-            rtOutputGainDB.write(clamped)
-            rtOutputGainLinear.write(Float(pow(10.0, clamped / 20.0)))
+    public var bands: [ParametricBand] {
+        get {
+            access(keyPath: \.bands)
+            return (0..<bandCount).map { makeBandFromRTSlots(index: $0) }
+        }
+        set {
+            let source = newValue.isEmpty ? ParametricBand.defaultFiveBands() : newValue
+            let current = (0..<bandCount).map { makeBandFromRTSlots(index: $0) }
+            let normalized = (0..<bandCount).map { idx -> ParametricBand in
+                guard idx < source.count else { return current[idx] }
+                let b = source[idx]
+                return ParametricBand(
+                    id: idx,
+                    isEnabled: b.isEnabled,
+                    shape: b.shape,
+                    frequencyHz: b.frequencyHz,
+                    gainDB: b.gainDB,
+                    q: b.q
+                )
+            }
+            guard normalized != current else { return }
+            withMutation(keyPath: \.bands) {
+                writeBandsToRTAndEngine(normalized)
+            }
+        }
+    }
+
+    public var outputGainDB: Double {
+        get {
+            access(keyPath: \.outputGainDB)
+            return rtOutputGainDB.read()
+        }
+        set {
+            let clamped = max(-24.0, min(24.0, newValue))
+            guard rtOutputGainDB.read() != clamped else { return }
+            withMutation(keyPath: \.outputGainDB) {
+                rtOutputGainDB.write(clamped)
+                rtOutputGainLinear.write(Float(pow(10.0, clamped / 20.0)))
+            }
         }
     }
 
     @ObservationIgnored public let bandCount: Int
-    @ObservationIgnored private var isSyncingFromRT = false
     @ObservationIgnored private let rtBypass = ScalarMailbox<Bool>(false)
     @ObservationIgnored private let rtOutputGainDB = ScalarMailbox<Double>(0.0)
     @ObservationIgnored private let rtOutputGainLinear = ScalarMailbox<Float>(1.0)
@@ -154,12 +187,19 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
         self.spectrumTap = AudioTap(capacityPowerOfTwo: 16_384, fftSize: 4_096, maxChannels: max(1, spectrumChannels))
         let initialBands = bands.isEmpty ? ParametricBand.defaultFiveBands() : bands
         self.bandCount = initialBands.count
-        self.bands = initialBands
         self.sampleRate = max(8_000.0, sampleRate)
 
         var mailboxes: [ScalarMailbox<Double>] = []
         mailboxes.reserveCapacity(initialBands.count * 5)
-        for b in initialBands {
+        for (idx, raw) in initialBands.enumerated() {
+            let b = ParametricBand(
+                id: idx,
+                isEnabled: raw.isEnabled,
+                shape: raw.shape,
+                frequencyHz: raw.frequencyHz,
+                gainDB: raw.gainDB,
+                q: raw.q
+            )
             mailboxes.append(ScalarMailbox(b.isEnabled ? 1.0 : 0.0))
             mailboxes.append(ScalarMailbox(Double(b.shape.rawValue)))
             mailboxes.append(ScalarMailbox(b.frequencyHz))
@@ -168,91 +208,78 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
         }
         self.rtBandScalars = mailboxes
         self.engine = EQFilterBank(stages: initialBands.count, sampleRate: self.sampleRate)
-        syncBandsToRTAndEngine()
+        pushRTSlotsToEngine()
     }
 
-    private func syncBandsToRTAndEngine() {
-        let n = min(bandCount, bands.count)
+    private func writeBandsToRTAndEngine(_ updated: [ParametricBand]) {
+        let n = min(bandCount, updated.count)
         for i in 0..<n {
             let base = i * 5
-            let b = bands[i]
+            let b = updated[i]
             rtBandScalars[base + 0].write(b.isEnabled ? 1.0 : 0.0)
             rtBandScalars[base + 1].write(Double(b.shape.rawValue))
             rtBandScalars[base + 2].write(b.frequencyHz)
             rtBandScalars[base + 3].write(b.gainDB)
             rtBandScalars[base + 4].write(b.q)
         }
+        pushRTSlotsToEngine()
+    }
+
+    private func pushRTSlotsToEngine() {
         rtDirtyBandMask.store(0, ordering: .releasing)
-        let sections = bands.prefix(bandCount).map { $0.makeBiquad(sampleRate: sampleRate) }
+        let sections = (0..<bandCount).map { makeBandFromRTSlots(index: $0).makeBiquad(sampleRate: sampleRate) }
         engine.updateSections(sections)
     }
 
-    /// Synchronize `@Observable` properties from lock-free RT parameter mailboxes when needed on control/UI access.
-    package func syncModelFromRTIfNeeded() {
-        guard rtAutomationDirty.exchange(false, ordering: .acquiringAndReleasing) else { return }
-        isSyncingFromRT = true
-        defer { isSyncingFromRT = false }
-
-        let byp = rtBypass.read()
-        if isBypassed != byp { isBypassed = byp }
-        let outDB = rtOutputGainDB.read()
-        if outputGainDB != outDB { outputGainDB = outDB }
-
-        var updated = bands
-        let n = min(bandCount, updated.count)
-        for i in 0..<n {
-            let base = i * 5
-            let en = rtBandScalars[base + 0].read() >= 0.5
-            let shRaw = max(0, min(ParametricFilterShape.allCases.count - 1, Int(rtBandScalars[base + 1].read().rounded())))
-            let sh = ParametricFilterShape(rawValue: shRaw) ?? .peaking
-            let hz = rtBandScalars[base + 2].read()
-            let db = rtBandScalars[base + 3].read()
-            let qv = rtBandScalars[base + 4].read()
-            updated[i] = ParametricBand(id: updated[i].id, isEnabled: en, shape: sh, frequencyHz: hz, gainDB: db, q: qv)
-        }
-        if bands != updated {
-            bands = updated
-        }
+    /// Notify `@Observable` subscribers on control/UI thread if RT parameter automation occurred, without clobbering RT mailboxes.
+    package func notifyObserversFromRTIfNeeded() {
+        guard rtAutomationDirty.load(ordering: .acquiring),
+              rtAutomationDirty.exchange(false, ordering: .acquiringAndReleasing) else { return }
+        withMutation(keyPath: \.isBypassed) {}
+        withMutation(keyPath: \.bands) {}
+        withMutation(keyPath: \.outputGainDB) {}
     }
 
     /// Wait-free, zero-allocation, zero-`@Observable` RT parameter write.
     @inline(__always)
     package func applyFastParameterRT(rel: Int, value: Float) -> Bool {
         if rel == 0 {
-            rtBypass.write(value >= 0.5)
-            rtAutomationDirty.store(true, ordering: .releasing)
+            let b = value >= 0.5
+            if rtBypass.read() != b {
+                rtBypass.write(b)
+                rtAutomationDirty.store(true, ordering: .releasing)
+            }
             return true
         }
         if rel >= 1 && rel <= 5 * bandCount {
             let bandIdx = (rel - 1) / 5
             let field = (rel - 1) % 5
             let slotIdx = bandIdx * 5 + field
+            let newVal: Double
             switch field {
-            case 0:
-                rtBandScalars[slotIdx].write(value >= 0.5 ? 1.0 : 0.0)
-            case 1:
-                let raw = max(0, min(ParametricFilterShape.allCases.count - 1, Int(value.rounded())))
-                rtBandScalars[slotIdx].write(Double(raw))
-            case 2:
-                rtBandScalars[slotIdx].write(max(20.0, min(20_000.0, Double(value))))
-            case 3:
-                rtBandScalars[slotIdx].write(max(-24.0, min(24.0, Double(value))))
-            case 4:
-                rtBandScalars[slotIdx].write(max(0.10, min(18.0, Double(value))))
-            default:
-                return false
+            case 0: newVal = value >= 0.5 ? 1.0 : 0.0
+            case 1: newVal = Double(max(0, min(ParametricFilterShape.allCases.count - 1, Int(value.rounded()))))
+            case 2: newVal = max(20.0, min(20_000.0, Double(value)))
+            case 3: newVal = max(-24.0, min(24.0, Double(value)))
+            case 4: newVal = max(0.10, min(18.0, Double(value)))
+            default: return false
             }
-            if bandIdx < 32 {
-                _ = rtDirtyBandMask.bitwiseOr(1 << UInt32(bandIdx), ordering: .acquiringAndReleasing)
+            if rtBandScalars[slotIdx].read() != newVal {
+                rtBandScalars[slotIdx].write(newVal)
+                if bandIdx < 32 {
+                    _ = rtDirtyBandMask.bitwiseOr(1 << UInt32(bandIdx), ordering: .acquiringAndReleasing)
+                }
+                rtAutomationDirty.store(true, ordering: .releasing)
             }
-            rtAutomationDirty.store(true, ordering: .releasing)
             return true
         }
         if rel == 1 + 5 * bandCount {
             let db = max(-24.0, min(24.0, Double(value)))
-            rtOutputGainDB.write(db)
-            rtOutputGainLinear.write(expf(Float(db) * 0.11512925464970229))
-            rtAutomationDirty.store(true, ordering: .releasing)
+            if rtOutputGainDB.read() != db {
+                rtOutputGainDB.write(db)
+                rtOutputGainLinear.write(expf(Float(db) * 0.11512925464970229))
+                rtAutomationDirty.store(true, ordering: .releasing)
+            }
             return true
         }
         return false
@@ -279,6 +306,8 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
     }
 
     public func responseCurveDB(frequenciesHz: [Double] = BiquadResponse.logFrequencies(count: 128)) -> [Double] {
+        access(keyPath: \.bands)
+        access(keyPath: \.outputGainDB)
         let sections = (0..<bandCount).map { i -> Model.Biquad in
             makeBandFromRTSlots(index: i).makeBiquad(sampleRate: sampleRate)
         }
@@ -381,39 +410,39 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
     }
 
     public func setParameterValue(_ value: Double, for id: String) {
-        syncModelFromRTIfNeeded()
         if id == "outputGain" {
             outputGainDB = max(-24.0, min(24.0, value))
             return
         }
-        for i in bands.indices {
-            let prefix = "band\(bands[i].id + 1)."
+        for i in 0..<bandCount {
+            let prefix = "band\(i + 1)."
             guard id.hasPrefix(prefix) else { continue }
             let field = id.dropFirst(prefix.count)
+            var current = bands
             switch field {
             case "enabled":
-                bands[i].isEnabled = value >= 0.5
+                current[i].isEnabled = value >= 0.5
             case "shape":
                 let raw = max(0, min(ParametricFilterShape.allCases.count - 1, Int(value.rounded())))
-                bands[i].shape = ParametricFilterShape(rawValue: raw) ?? .peaking
+                current[i].shape = ParametricFilterShape(rawValue: raw) ?? .peaking
             case "freq":
-                bands[i].frequencyHz = max(20.0, min(20_000.0, value))
+                current[i].frequencyHz = max(20.0, min(20_000.0, value))
             case "gain":
-                bands[i].gainDB = max(-24.0, min(24.0, value))
+                current[i].gainDB = max(-24.0, min(24.0, value))
             case "q":
-                bands[i].q = max(0.10, min(18.0, value))
+                current[i].q = max(0.10, min(18.0, value))
             default:
-                break
+                return
             }
+            bands = current
             return
         }
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
-        syncModelFromRTIfNeeded()
         self.sampleRate = max(8_000.0, sampleRate)
         engine = EQFilterBank(stages: bandCount, sampleRate: self.sampleRate, maxChannels: maxChannels, maxFrames: maxFrames)
-        syncBandsToRTAndEngine()
+        pushRTSlotsToEngine()
     }
 
     public func reset() {

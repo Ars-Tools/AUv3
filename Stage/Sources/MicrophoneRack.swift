@@ -306,9 +306,7 @@ public final class MicrophoneStrip: @unchecked Sendable {
     fileprivate var modules: [any EffectProcessor] { [eq, compressor] }
 
     public func capture() -> [SingleEffectState] {
-        eq.syncModelFromRTIfNeeded()
-        compressor.syncModelFromRTIfNeeded()
-        return modules.map { fx in
+        modules.map { fx in
             let pairs = fx.parameterDescriptors.map { ($0.id, fx.parameterValue(for: $0.id)) }
             return .init(effectID: fx.effectID, isBypassed: fx.isBypassed,
                          parameters: Dictionary(uniqueKeysWithValues: pairs))
@@ -316,8 +314,6 @@ public final class MicrophoneStrip: @unchecked Sendable {
     }
 
     fileprivate func restore(_ state: [SingleEffectState], gain: Double) {
-        eq.syncModelFromRTIfNeeded()
-        compressor.syncModelFromRTIfNeeded()
         gainDB = min(12, max(-36, gain))
         for fx in modules {
             if let snap = state.first(where: { $0.effectID == fx.effectID }) {
@@ -344,11 +340,24 @@ public final class MicrophoneStrip: @unchecked Sendable {
 
 @Observable
 public final class MicrophoneRack: @unchecked Sendable {
-    public let strips: [MicrophoneStrip]
-    private let ch0IsolatedStrip: MicrophoneStrip
-    public var parametricEQ: ParametricEQ { strips[0].eq }
-    public var compressor: Compressor { strips[0].compressor }
-    public var allModules: [any EffectProcessor] { strips[0].modules }
+    @ObservationIgnored private let storageStrips: [MicrophoneStrip]
+    @ObservationIgnored private let ch0IsolatedStrip: MicrophoneStrip
+    public var strips: [MicrophoneStrip] {
+        syncRTParametersToModelIfNeeded()
+        return storageStrips
+    }
+    public var parametricEQ: ParametricEQ {
+        syncRTParametersToModelIfNeeded()
+        return storageStrips[0].eq
+    }
+    public var compressor: Compressor {
+        syncRTParametersToModelIfNeeded()
+        return storageStrips[0].compressor
+    }
+    public var allModules: [any EffectProcessor] {
+        syncRTParametersToModelIfNeeded()
+        return storageStrips[0].modules
+    }
     public private(set) var linked = true {
         didSet { linkedRT.write(linked) }
     }
@@ -379,6 +388,7 @@ public final class MicrophoneRack: @unchecked Sendable {
     @ObservationIgnored private let linkedRT = ScalarMailbox<Bool>(true)
     @ObservationIgnored private let bypassedRT = ScalarMailbox<Bool>(false)
     @ObservationIgnored private let isolatedMaskRT = ScalarMailbox<UInt32>(0)
+    @ObservationIgnored private let rtParamDirty = Atomic<Bool>(false)
     @ObservationIgnored private let nonLFEPtrsMem: Autorelease.Memory
     @ObservationIgnored private let inputFilter: StageInputFilterBank
     @ObservationIgnored package var lastInputFilterActiveChannels: Int { inputFilter.lastActiveChannelCount }
@@ -386,7 +396,7 @@ public final class MicrophoneRack: @unchecked Sendable {
     public init(sampleRate: Double = 48_000) {
         let cap = GA.MIMORoomProcessor.maxReceivers
         // Strip 0 processes linked group mics: its analyzer averages per-mic power spectra.
-        strips = (0..<cap).map {
+        storageStrips = (0..<cap).map {
             MicrophoneStrip(
                 rate: sampleRate,
                 spectrumChannels: $0 == 0 ? cap : 1,
@@ -398,6 +408,18 @@ public final class MicrophoneRack: @unchecked Sendable {
         hardwarePickups = [MicrophonePickup](repeating: .omni, count: cap)
         nonLFEPtrsMem = Autorelease.Memory(byteCount: cap * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
         inputFilter = StageInputFilterBank(sampleRate: sampleRate, maxChannels: cap)
+    }
+
+    /// Flushes pending RT AUParameter change notifications to `@Observable` subscribers on non-RT access.
+    public func syncRTParametersToModelIfNeeded() {
+        guard rtParamDirty.load(ordering: .acquiring),
+              rtParamDirty.exchange(false, ordering: .acquiringAndReleasing) else { return }
+        for strip in storageStrips {
+            strip.eq.notifyObserversFromRTIfNeeded()
+            strip.compressor.notifyObserversFromRTIfNeeded()
+        }
+        ch0IsolatedStrip.eq.notifyObserversFromRTIfNeeded()
+        ch0IsolatedStrip.compressor.notifyObserversFromRTIfNeeded()
     }
 
     public func pickup(forChannel channel: Int) -> MicrophonePickup {
@@ -415,15 +437,16 @@ public final class MicrophoneRack: @unchecked Sendable {
     }
 
     public func strip(forChannel channel: Int) -> MicrophoneStrip {
-        let clamped = min(max(0, channel), strips.count - 1)
+        syncRTParametersToModelIfNeeded()
+        let clamped = min(max(0, channel), storageStrips.count - 1)
         let mode = pickups[clamped]
         if clamped == 0 && !mode.participatesInLinkedProcessing {
             return ch0IsolatedStrip
         }
         if linked && mode.participatesInLinkedProcessing {
-            return strips[0]
+            return storageStrips[0]
         }
-        return strips[clamped]
+        return storageStrips[clamped]
     }
 
     /// Sets the pickup mode for `channel`, marking `hasExplicitPickups = true` and resetting its strip to `Bypass` when `pickup.defaultsInsertChainToBypass`.
@@ -563,30 +586,31 @@ public final class MicrophoneRack: @unchecked Sendable {
     public func resetAllToCleanDefaults() { applyState(nil) }
 
     public func setLinked(_ value: Bool, from index: Int) {
-        guard linked != value, strips.indices.contains(index) else { return }
+        syncRTParametersToModelIfNeeded()
+        guard linked != value, storageStrips.indices.contains(index) else { return }
         if value {
             let srcChannel: Int? = pickups[index].participatesInLinkedProcessing
                 ? index
-                : strips.indices.first(where: { pickups[$0].participatesInLinkedProcessing })
+                : storageStrips.indices.first(where: { pickups[$0].participatesInLinkedProcessing })
             if let srcChannel, srcChannel != 0 {
-                let source = strips[srcChannel]
-                strips[0].restore(source.capture(), gain: source.gainDB)
+                let source = storageStrips[srcChannel]
+                storageStrips[0].restore(source.capture(), gain: source.gainDB)
             }
-            strips[0].eq.reset()
-            strips[0].compressor.reset()
+            storageStrips[0].eq.reset()
+            storageStrips[0].compressor.reset()
         } else {
-            let linkedSettings = strips[0].capture()
-            let linkedGain = strips[0].gainDB
-            for i in 1..<strips.count where pickups[i].participatesInLinkedProcessing {
-                strips[i].restore(linkedSettings, gain: linkedGain)
+            let linkedSettings = storageStrips[0].capture()
+            let linkedGain = storageStrips[0].gainDB
+            for i in 1..<storageStrips.count where pickups[i].participatesInLinkedProcessing {
+                storageStrips[i].restore(linkedSettings, gain: linkedGain)
             }
         }
         linked = value
     }
 
     public func process(channels: UnsafeBufferPointer<UnsafeMutablePointer<Float>>, frameCount: Int) {
-        guard frameCount > 0, let base = channels.baseAddress, channels.count <= strips.count else { return }
-        let count = min(channels.count, strips.count)
+        guard frameCount > 0, let base = channels.baseAddress, channels.count <= storageStrips.count else { return }
+        let count = min(channels.count, storageStrips.count)
         inputFilter.process(channels: channels, frameCount: frameCount)
         let isLinked = linkedRT.read()
         let isMasterBypassed = bypassedRT.read()
@@ -596,13 +620,13 @@ public final class MicrophoneRack: @unchecked Sendable {
         if isMasterBypassed {
             if isLinked {
                 if isolatedMask == 0 {
-                    strips[0].eq.spectrumTap.pushChannels(channels, count: frameCount)
+                    storageStrips[0].eq.spectrumTap.pushChannels(channels, count: frameCount)
                 } else {
                     var linkedCount = 0
                     for i in 0..<count {
                         let chIsolated = (i < 32) && ((isolatedMask & (1 << UInt32(i))) != 0)
                         if chIsolated {
-                            let isoStrip = (i == 0) ? ch0IsolatedStrip : strips[i]
+                            let isoStrip = (i == 0) ? ch0IsolatedStrip : storageStrips[i]
                             isoStrip.eq.spectrumTap.pushChannels(
                                 UnsafeBufferPointer(start: base.advanced(by: i), count: 1),
                                 count: frameCount
@@ -613,7 +637,7 @@ public final class MicrophoneRack: @unchecked Sendable {
                         }
                     }
                     if linkedCount > 0 {
-                        strips[0].eq.spectrumTap.pushChannels(
+                        storageStrips[0].eq.spectrumTap.pushChannels(
                             UnsafeBufferPointer(start: nonLFEPtrs, count: linkedCount),
                             count: frameCount
                         )
@@ -622,7 +646,7 @@ public final class MicrophoneRack: @unchecked Sendable {
             } else {
                 for i in 0..<count {
                     let chIsolated = (i < 32) && ((isolatedMask & (1 << UInt32(i))) != 0)
-                    let target = (i == 0 && chIsolated) ? ch0IsolatedStrip : strips[i]
+                    let target = (i == 0 && chIsolated) ? ch0IsolatedStrip : storageStrips[i]
                     target.eq.spectrumTap.pushChannels(
                         UnsafeBufferPointer(start: base.advanced(by: i), count: 1),
                         count: frameCount
@@ -634,13 +658,13 @@ public final class MicrophoneRack: @unchecked Sendable {
 
         if isLinked {
             if isolatedMask == 0 {
-                strips[0].process(channels, frameCount)
+                storageStrips[0].process(channels, frameCount)
             } else {
                 var linkedCount = 0
                 for i in 0..<count {
                     let chIsolated = (i < 32) && ((isolatedMask & (1 << UInt32(i))) != 0)
                     if chIsolated {
-                        let isoStrip = (i == 0) ? ch0IsolatedStrip : strips[i]
+                        let isoStrip = (i == 0) ? ch0IsolatedStrip : storageStrips[i]
                         isoStrip.process(UnsafeBufferPointer(start: base.advanced(by: i), count: 1), frameCount)
                     } else {
                         nonLFEPtrs[linkedCount] = base[i]
@@ -648,13 +672,13 @@ public final class MicrophoneRack: @unchecked Sendable {
                     }
                 }
                 if linkedCount > 0 {
-                    strips[0].process(UnsafeBufferPointer(start: nonLFEPtrs, count: linkedCount), frameCount)
+                    storageStrips[0].process(UnsafeBufferPointer(start: nonLFEPtrs, count: linkedCount), frameCount)
                 }
             }
         } else {
             for i in 0..<count {
                 let chIsolated = (i < 32) && ((isolatedMask & (1 << UInt32(i))) != 0)
-                let target = (i == 0 && chIsolated) ? ch0IsolatedStrip : strips[i]
+                let target = (i == 0 && chIsolated) ? ch0IsolatedStrip : storageStrips[i]
                 target.process(UnsafeBufferPointer(start: base.advanced(by: i), count: 1), frameCount)
             }
         }
@@ -689,13 +713,8 @@ public final class MicrophoneRack: @unchecked Sendable {
 
     @discardableResult
     public func handleAUParameter(address: AUParameterAddress, value: AUValue) -> Bool {
-        if let target = resolveFast(address), applyAUParameterFast(address: address, value: value) {
-            let strip = strips[target.stripIndex]
-            if target.isCompressor {
-                strip.compressor.syncModelFromRTIfNeeded()
-            } else {
-                strip.eq.syncModelFromRTIfNeeded()
-            }
+        if applyAUParameterFast(address: address, value: value) {
+            syncRTParametersToModelIfNeeded()
             return true
         }
         guard let (fx, base) = resolve(address) else { return false }
@@ -725,7 +744,7 @@ public final class MicrophoneRack: @unchecked Sendable {
             stripIdx = 1 + Int((address - 2_000) / 300)
             stripBase = 2_000 + UInt64(stripIdx - 1) * 300
         }
-        guard stripIdx >= 0 && stripIdx < strips.count else { return nil }
+        guard stripIdx >= 0 && stripIdx < storageStrips.count else { return nil }
         if address < stripBase + 100 {
             return (stripIdx, false, Int(address - stripBase))
         }
@@ -735,22 +754,35 @@ public final class MicrophoneRack: @unchecked Sendable {
         return nil
     }
 
+    @inline(__always)
+    private func resolveStripRT(index: Int) -> MicrophoneStrip {
+        if index == 0 && !linkedRT.read() && ((isolatedMaskRT.read() & 1) != 0) {
+            return ch0IsolatedStrip
+        }
+        return storageStrips[index]
+    }
+
     /// Wait-free, zero-allocation, zero-ARC, zero-`@Observable` RT parameter update.
     @discardableResult
     public func applyAUParameterFast(address: UInt64, value: Float) -> Bool {
         guard let target = resolveFast(address) else { return false }
-        let strip = strips[target.stripIndex]
+        let strip = resolveStripRT(index: target.stripIndex)
+        let applied: Bool
         if target.isCompressor {
-            return strip.compressor.applyFastParameterRT(rel: target.rel, value: value)
+            applied = strip.compressor.applyFastParameterRT(rel: target.rel, value: value)
         } else {
-            return strip.eq.applyFastParameterRT(rel: target.rel, value: value)
+            applied = strip.eq.applyFastParameterRT(rel: target.rel, value: value)
         }
+        if applied {
+            rtParamDirty.store(true, ordering: .releasing)
+        }
+        return applied
     }
 
     /// Wait-free, zero-allocation, zero-ARC, zero-`@Observable` RT parameter read.
     public func readAUParameterFast(address: UInt64) -> Float? {
         guard let target = resolveFast(address) else { return nil }
-        let strip = strips[target.stripIndex]
+        let strip = resolveStripRT(index: target.stripIndex)
         if target.isCompressor {
             return strip.compressor.readFastParameterRT(rel: target.rel)
         } else {
@@ -759,6 +791,7 @@ public final class MicrophoneRack: @unchecked Sendable {
     }
 
     public func captureState() -> MicrophoneState {
+        syncRTParametersToModelIfNeeded()
         var isoMods: [Int: [SingleEffectState]] = [:]
         var isoGains: [Int: Double] = [:]
         for ch in 0..<strips.count where !pickups[ch].participatesInLinkedProcessing {

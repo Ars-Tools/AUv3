@@ -18,20 +18,103 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
     public let effectID = "dynamics.compressor"
     public let effectName = "Studio Compressor"
 
-    public var isBypassed: Bool = false {
-        didSet { rtBypass.write(isBypassed) }
+    public var isBypassed: Bool {
+        get {
+            access(keyPath: \.isBypassed)
+            return rtBypass.read()
+        }
+        set {
+            guard rtBypass.read() != newValue else { return }
+            withMutation(keyPath: \.isBypassed) {
+                rtBypass.write(newValue)
+            }
+        }
     }
 
-    public var thresholdDB: Double = -18.0   { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
-    public var ratio: Double = 3.0           { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
-    public var kneeDB: Double = 6.0          { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
-    public var attackMs: Double = 12.0       { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
-    public var releaseMs: Double = 140.0     { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
-    public var makeupDB: Double = 2.0        { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
-    public var sidechainHPFHz: Double = 90.0 { didSet { guard !isSyncingFromRT else { return }; updateSidechainFilterAndSync() } }
-    public var mixPercent: Double = 100.0    { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
+    public var thresholdDB: Double {
+        get { access(keyPath: \.thresholdDB); return rtScalars[0].read() }
+        set {
+            let v = max(-60.0, min(0.0, newValue))
+            guard rtScalars[0].read() != v else { return }
+            withMutation(keyPath: \.thresholdDB) { rtScalars[0].write(v); publishFromRTScalars() }
+        }
+    }
+
+    public var ratio: Double {
+        get { access(keyPath: \.ratio); return rtScalars[1].read() }
+        set {
+            let v = max(1.0, min(20.0, newValue))
+            guard rtScalars[1].read() != v else { return }
+            withMutation(keyPath: \.ratio) { rtScalars[1].write(v); publishFromRTScalars() }
+        }
+    }
+
+    public var kneeDB: Double {
+        get { access(keyPath: \.kneeDB); return rtScalars[2].read() }
+        set {
+            let v = max(0.0, min(24.0, newValue))
+            guard rtScalars[2].read() != v else { return }
+            withMutation(keyPath: \.kneeDB) { rtScalars[2].write(v); publishFromRTScalars() }
+        }
+    }
+
+    public var attackMs: Double {
+        get { access(keyPath: \.attackMs); return rtScalars[3].read() }
+        set {
+            let v = max(0.2, min(200.0, newValue))
+            guard rtScalars[3].read() != v else { return }
+            withMutation(keyPath: \.attackMs) { rtScalars[3].write(v); publishFromRTScalars() }
+        }
+    }
+
+    public var releaseMs: Double {
+        get { access(keyPath: \.releaseMs); return rtScalars[4].read() }
+        set {
+            let v = max(15.0, min(1_500.0, newValue))
+            guard rtScalars[4].read() != v else { return }
+            withMutation(keyPath: \.releaseMs) { rtScalars[4].write(v); publishFromRTScalars() }
+        }
+    }
+
+    public var sidechainHPFHz: Double {
+        get { access(keyPath: \.sidechainHPFHz); return rtScalars[5].read() }
+        set {
+            let v = max(20.0, min(600.0, newValue))
+            guard rtScalars[5].read() != v else { return }
+            withMutation(keyPath: \.sidechainHPFHz) {
+                rtScalars[5].write(v)
+                publishSidechainAndParamsFromRTScalars()
+            }
+        }
+    }
+
+    public var makeupDB: Double {
+        get { access(keyPath: \.makeupDB); return rtScalars[6].read() }
+        set {
+            let v = max(-12.0, min(24.0, newValue))
+            guard rtScalars[6].read() != v else { return }
+            withMutation(keyPath: \.makeupDB) { rtScalars[6].write(v); publishFromRTScalars() }
+        }
+    }
+
+    public var mixPercent: Double {
+        get { access(keyPath: \.mixPercent); return rtScalars[7].read() }
+        set {
+            let v = max(0.0, min(100.0, newValue))
+            guard rtScalars[7].read() != v else { return }
+            withMutation(keyPath: \.mixPercent) { rtScalars[7].write(v); publishFromRTScalars() }
+        }
+    }
+
     /// Sample-rate-invariant RMS power pre-smoothing window (`ms`; `0` = instantaneous sample-squared detector).
-    public var rmsWindowMs: Double = 5.0     { didSet { guard !isSyncingFromRT else { return }; syncControlToRT() } }
+    public var rmsWindowMs: Double {
+        get { access(keyPath: \.rmsWindowMs); return rtScalars[8].read() }
+        set {
+            let v = max(0.0, min(50.0, newValue))
+            guard rtScalars[8].read() != v else { return }
+            withMutation(keyPath: \.rmsWindowMs) { rtScalars[8].write(v); publishFromRTScalars() }
+        }
+    }
 
     /// Latest block peak gain reduction in positive dB for UI metering.
     public var currentGainReductionDB: Double {
@@ -52,7 +135,6 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         rms > 1.0e-9 ? 20.0 * log10(Double(rms)) : -.infinity
     }
 
-    @ObservationIgnored private var isSyncingFromRT = false
     @ObservationIgnored private let rtBypass = ScalarMailbox<Bool>(false)
     @ObservationIgnored private let grMailbox = ScalarMailbox<Float>(0.0)
     @ObservationIgnored private let inputRMSMailbox = ScalarMailbox<Float>(0.0)
@@ -184,22 +266,18 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         )
     }
 
-    private func syncControlToRT() {
-        rtScalars[0].write(max(-60.0, min(0.0, thresholdDB)))
-        rtScalars[1].write(max(1.0, min(20.0, ratio)))
-        rtScalars[2].write(max(0.0, min(24.0, kneeDB)))
-        rtScalars[3].write(max(0.2, min(200.0, attackMs)))
-        rtScalars[4].write(max(15.0, min(1_500.0, releaseMs)))
-        rtScalars[5].write(max(20.0, min(600.0, sidechainHPFHz)))
-        rtScalars[6].write(max(-12.0, min(24.0, makeupDB)))
-        rtScalars[7].write(max(0.0, min(100.0, mixPercent)))
-        rtScalars[8].write(max(0.0, min(50.0, rmsWindowMs)))
+    private func publishFromRTScalars() {
         rtParamsDirty.store(false, ordering: .releasing)
-
         let p = Self.makeCParams(
-            thresholdDB: thresholdDB, ratio: ratio, kneeDB: kneeDB,
-            attackMs: attackMs, releaseMs: releaseMs, scHPFHz: sidechainHPFHz,
-            makeupDB: makeupDB, mixPercent: mixPercent, rmsWindowMs: rmsWindowMs,
+            thresholdDB: rtScalars[0].read(),
+            ratio: rtScalars[1].read(),
+            kneeDB: rtScalars[2].read(),
+            attackMs: rtScalars[3].read(),
+            releaseMs: rtScalars[4].read(),
+            scHPFHz: rtScalars[5].read(),
+            makeupDB: rtScalars[6].read(),
+            mixPercent: rtScalars[7].read(),
+            rmsWindowMs: rtScalars[8].read(),
             sampleRate: sampleRate
         )
         controlLock.withLock { _ in
@@ -207,55 +285,63 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
         }
     }
 
-    private func updateSidechainFilterAndSync() {
-        let coeff = Self.makeSidechainCoeff(hz: sidechainHPFHz, sampleRate: sampleRate)
+    private func publishSidechainAndParamsFromRTScalars() {
+        let coeff = Self.makeSidechainCoeff(hz: rtScalars[5].read(), sampleRate: sampleRate)
         rtHPFDirty.store(false, ordering: .releasing)
         controlLock.withLock { _ in
             scCoeffMailbox.write { $0[0] = coeff }
         }
-        syncControlToRT()
+        publishFromRTScalars()
     }
 
-    package func syncModelFromRTIfNeeded() {
-        guard rtAutomationDirty.exchange(false, ordering: .acquiringAndReleasing) else { return }
-        isSyncingFromRT = true
-        defer { isSyncingFromRT = false }
-        let byp = rtBypass.read()
-        if isBypassed != byp { isBypassed = byp }
-        let t = rtScalars[0].read(); if thresholdDB != t { thresholdDB = t }
-        let r = rtScalars[1].read(); if ratio != r { ratio = r }
-        let k = rtScalars[2].read(); if kneeDB != k { kneeDB = k }
-        let a = rtScalars[3].read(); if attackMs != a { attackMs = a }
-        let rl = rtScalars[4].read(); if releaseMs != rl { releaseMs = rl }
-        let hp = rtScalars[5].read(); if sidechainHPFHz != hp { sidechainHPFHz = hp }
-        let mk = rtScalars[6].read(); if makeupDB != mk { makeupDB = mk }
-        let mx = rtScalars[7].read(); if mixPercent != mx { mixPercent = mx }
+    /// Notify `@Observable` subscribers on control/UI thread if RT parameter automation occurred, without clobbering RT mailboxes.
+    package func notifyObserversFromRTIfNeeded() {
+        guard rtAutomationDirty.load(ordering: .acquiring),
+              rtAutomationDirty.exchange(false, ordering: .acquiringAndReleasing) else { return }
+        withMutation(keyPath: \.isBypassed) {}
+        withMutation(keyPath: \.thresholdDB) {}
+        withMutation(keyPath: \.ratio) {}
+        withMutation(keyPath: \.kneeDB) {}
+        withMutation(keyPath: \.attackMs) {}
+        withMutation(keyPath: \.releaseMs) {}
+        withMutation(keyPath: \.sidechainHPFHz) {}
+        withMutation(keyPath: \.makeupDB) {}
+        withMutation(keyPath: \.mixPercent) {}
     }
 
     /// Wait-free, zero-allocation, zero-`@Observable` RT parameter write.
     @inline(__always)
     package func applyFastParameterRT(rel: Int, value: Float) -> Bool {
-        let d = Double(value)
-        switch rel {
-        case 0:
-            rtBypass.write(value >= 0.5)
-            rtAutomationDirty.store(true, ordering: .releasing)
+        if rel == 0 {
+            let b = value >= 0.5
+            if rtBypass.read() != b {
+                rtBypass.write(b)
+                rtAutomationDirty.store(true, ordering: .releasing)
+            }
             return true
-        case 1: rtScalars[0].write(max(-60.0, min(0.0, d)))
-        case 2: rtScalars[1].write(max(1.0, min(20.0, d)))
-        case 3: rtScalars[2].write(max(0.0, min(24.0, d)))
-        case 4: rtScalars[3].write(max(0.2, min(200.0, d)))
-        case 5: rtScalars[4].write(max(15.0, min(1_500.0, d)))
-        case 6:
-            rtScalars[5].write(max(20.0, min(600.0, d)))
-            rtHPFDirty.store(true, ordering: .releasing)
-        case 7: rtScalars[6].write(max(-12.0, min(24.0, d)))
-        case 8: rtScalars[7].write(max(0.0, min(100.0, d)))
-        default:
-            return false
         }
-        rtParamsDirty.store(true, ordering: .releasing)
-        rtAutomationDirty.store(true, ordering: .releasing)
+        let d = Double(value)
+        let slotIdx: Int
+        let clamped: Double
+        switch rel {
+        case 1: slotIdx = 0; clamped = max(-60.0, min(0.0, d))
+        case 2: slotIdx = 1; clamped = max(1.0, min(20.0, d))
+        case 3: slotIdx = 2; clamped = max(0.0, min(24.0, d))
+        case 4: slotIdx = 3; clamped = max(0.2, min(200.0, d))
+        case 5: slotIdx = 4; clamped = max(15.0, min(1_500.0, d))
+        case 6: slotIdx = 5; clamped = max(20.0, min(600.0, d))
+        case 7: slotIdx = 6; clamped = max(-12.0, min(24.0, d))
+        case 8: slotIdx = 7; clamped = max(0.0, min(100.0, d))
+        default: return false
+        }
+        if rtScalars[slotIdx].read() != clamped {
+            rtScalars[slotIdx].write(clamped)
+            if rel == 6 {
+                rtHPFDirty.store(true, ordering: .releasing)
+            }
+            rtParamsDirty.store(true, ordering: .releasing)
+            rtAutomationDirty.store(true, ordering: .releasing)
+        }
         return true
     }
 
@@ -311,7 +397,6 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
     }
 
     public func setParameterValue(_ value: Double, for id: String) {
-        syncModelFromRTIfNeeded()
         switch id {
         case "threshold":    thresholdDB = max(-60.0, min(0.0, value))
         case "ratio":        ratio = max(1.0, min(20.0, value))
@@ -326,7 +411,6 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
     }
 
     public func prepare(sampleRate: Double, maxChannels: Int, maxFrames: Int) {
-        syncModelFromRTIfNeeded()
         self.sampleRate = max(8_000.0, sampleRate)
         self.maxChannels = max(1, maxChannels)
         self.maxFrames = max(64, maxFrames)
@@ -355,7 +439,7 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
             rebuildSidechainPointers(channels: scChannelCapacity, frames: scratchCapacity)
         }
         compState = efx_compressor_state_t()
-        updateSidechainFilterAndSync()
+        publishSidechainAndParamsFromRTScalars()
     }
 
     public func reset() {
@@ -428,7 +512,6 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
                 } else {
                     scConstPtrs[ch] = UnsafePointer(src)
                 }
-                // Advance audio pointer view for this chunk via scMutPtrs if needed; restore below
             }
 
             if activeParams.hpf_enabled {

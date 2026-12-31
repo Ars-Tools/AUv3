@@ -3,6 +3,7 @@
 //  AUv3 StageTests — Concurrent Lock-Free RT AUParameter Stress, Active-Channel Biquad & HIG Verification
 //
 
+import AudioToolbox
 import Dynamics
 import Foundation
 import PSP
@@ -100,5 +101,75 @@ import simd
         let tris = geom.arrayAxisTriangles()
         // Closed pole (8 quads + 16 cap tris = 96v) + double-sided ring (96v) + closed 5-face shaft (30v) + closed 6-tri pyramid (18v) + double-sided 8-seg arc (96v) = 336 vertices
         #expect(tris.count == 336 && tris.count % 3 == 0)
+    }
+
+    @Test("applyAUParameterFast & microphoneParameterCallback Synchronize @Observable Model, Unlinking & captureState()")
+    func applyAUParameterFastSyncsObservableModelAndCaptureState() throws {
+        let rack = MicrophoneRack(sampleRate: 48_000.0)
+        rack.prepare(sampleRate: 48_000.0, maxChannels: 4, maxFrames: 512)
+        let raw = Unmanaged.passUnretained(rack).toOpaque()
+
+        // Wire an AUParameterTree whose implementorValueObserver routes exclusively through `applyAUParameterFast`
+        let tree = AUParameterTree.createTree(withChildren: rack.makeAUParameterGroups())
+        tree.implementorValueObserver = { param, value in
+            _ = rack.applyAUParameterFast(address: param.address, value: value)
+        }
+        tree.implementorValueProvider = { param in
+            rack.readAUParameterFast(address: param.address) ?? 0
+        }
+
+        // 1. Compressor bypass via AUParameterTree (address 1_200): false -> true -> false
+        rack.compressor.isBypassed = false
+        #expect(!rack.compressor.isBypassed)
+        let compBypassParam = try #require(tree.parameter(withAddress: 1_200))
+        compBypassParam.value = 1.0
+        #expect(rack.compressor.isBypassed == true)
+        compBypassParam.value = 0.0
+        #expect(rack.compressor.isBypassed == false)
+
+        // Also verify Compressor scalar parameters via fast RT callback
+        microphoneParameterCallback(raw, 1_201, -27.5) // threshold
+        microphoneParameterCallback(raw, 1_202, 6.0)   // ratio
+        #expect(abs(rack.compressor.thresholdDB - (-27.5)) < 1e-5)
+        #expect(abs(rack.compressor.ratio - 6.0) < 1e-5)
+
+        // 2. Mid-buffer RT event `address: 1_000 (eqBypass), value: 0.0` updates `rack.parametricEQ.isBypassed`
+        #expect(rack.parametricEQ.isBypassed == true)
+        microphoneParameterCallback(raw, 1_000, 0.0)
+        #expect(rack.parametricEQ.isBypassed == false)
+
+        // 3. Mid-buffer RT event `eqBand1Gain (1_004) = +12.0 dB` updates `rack.parametricEQ.bands[0].gainDB`
+        microphoneParameterCallback(raw, 1_004, 12.0)
+        #expect(abs(rack.parametricEQ.bands[0].gainDB - 12.0) < 1e-5)
+
+        // Reset both strips' EQ bypass to true, then unlink and test per-strip address `2_000` + `captureState()`!
+        microphoneParameterCallback(raw, 1_000, 1.0)
+        #expect(rack.parametricEQ.isBypassed == true)
+
+        // 4. Unlink (`setLinked(false, from: 0)` copies pending +12.0 dB to strip 1!), then toggle strip 1 EQ active via `2_000`
+        rack.setLinked(false, from: 0)
+        #expect(abs(rack.strips[1].eq.bands[0].gainDB - 12.0) < 1e-5)
+        #expect(rack.strips[0].eq.isBypassed && rack.strips[1].eq.isBypassed)
+
+        let strip1EQBypass = try #require(tree.parameter(withAddress: 2_000))
+        strip1EQBypass.value = 0.0
+        microphoneParameterCallback(raw, 2_004, -7.5) // strip 1 band 1 gain
+
+        #expect(!rack.strips[1].eq.isBypassed && rack.strips[0].eq.isBypassed)
+        #expect(abs(rack.strips[1].eq.bands[0].gainDB - (-7.5)) < 1e-5)
+        #expect(abs(rack.strips[0].eq.bands[0].gainDB - 12.0) < 1e-5)
+
+        // Verify `captureState()` (used by `AUAudioUnit.fullState`) persists all fast RT parameter mutations!
+        let encoded = try JSONEncoder().encode(rack.captureState())
+        let restored = MicrophoneRack(sampleRate: 48_000.0)
+        restored.prepare(sampleRate: 48_000.0, maxChannels: 4, maxFrames: 512)
+        restored.applyState(try JSONDecoder().decode(MicrophoneState.self, from: encoded))
+
+        #expect(!restored.linked)
+        #expect(restored.strips[0].eq.isBypassed && !restored.strips[1].eq.isBypassed)
+        #expect(!restored.strips[0].compressor.isBypassed)
+        #expect(abs(restored.strips[0].compressor.thresholdDB - (-27.5)) < 1e-5)
+        #expect(abs(restored.strips[0].eq.bands[0].gainDB - 12.0) < 1e-5)
+        #expect(abs(restored.strips[1].eq.bands[0].gainDB - (-7.5)) < 1e-5)
     }
 }
