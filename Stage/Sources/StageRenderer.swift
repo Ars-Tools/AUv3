@@ -551,7 +551,7 @@ public final class StageRenderer {
                 camUp = simd_cross(camRight, camFwd)
                 let focusPoint = c + SIMD3<Float>(0, 0, Float(rec.plane))
                 focusDist = max(0.75, simd_dot(focusPoint - context.eye, camFwd))
-                lensRadius = 0.22
+                lensRadius = 0.085
             }
 
             let roomUniforms = StageRoomUniforms(

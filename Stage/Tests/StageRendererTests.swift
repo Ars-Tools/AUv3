@@ -123,25 +123,24 @@ import simd
         let emptyPx = try renderPixels(room: anechoic, matrix: persp)
         #expect(emptyPx.allSatisfy { $0 == 0 })
 
-        // 2. Studio (`5 x 6 x 3.5 m`): zero wireframe spikes; Left/Back corner (`x=-2.5, y=+3.0` -> `px ≈ 164.6, py = 128`) blurs across multiple pixels.
-        var studio = RoomDesign()
-        studio.enabled = true; studio.width = 5; studio.length = 6; studio.height = 3.5
-        let studioPx = try renderPixels(room: studio, matrix: persp)
-        let studioMaxRGB = stride(from: 0, to: studioPx.count, by: 4).map {
-            max(studioPx[$0], max(studioPx[$0 + 1], studioPx[$0 + 2]))
+        // 2. Smallest Booth (`3.5 x 4.0 x 2.6 m`, `rawDelta ≈ 2.0 m`): stays nearly crisp at Left/Back corner (`x=-1.75, y=+2.0` -> `px ≈ 181.3`).
+        var booth = RoomDesign()
+        booth.enabled = true; booth.width = 3.5; booth.length = 4.0; booth.height = 2.6
+        let boothPx = try renderPixels(room: booth, matrix: persp)
+        let boothMaxRGB = stride(from: 0, to: boothPx.count, by: 4).map {
+            max(boothPx[$0], max(boothPx[$0 + 1], boothPx[$0 + 2]))
         }.max() ?? 0
-        #expect(studioMaxRGB > 30 && studioMaxRGB < 150)
+        #expect(boothMaxRGB > 30 && boothMaxRGB < 150)
 
-        let stRow = (154...176).map { x in luma(studioPx, x, 128) }
-        let stLeft = stRow.first!, stBack = stRow.last!
-        let stSpan = stLeft - stBack
-        #expect(stSpan > 8.0)
-        let stMidCount = stRow.filter { $0 > stBack + 0.15 * stSpan && $0 < stLeft - 0.15 * stSpan }.count
-        let stMaxStep = zip(stRow, stRow.dropFirst()).map { abs($0 - $1) }.max() ?? 0
-        #expect(stMidCount >= 4)
-        #expect(stMaxStep < 0.45 * stSpan)
+        let bRow = (176...187).map { x in luma(boothPx, x, 128) }
+        let bLeft = bRow.first!, bBack = bRow.last!
+        let bSpan = bLeft - bBack
+        #expect(bSpan > 8.0)
+        let bMaxStep = zip(bRow, bRow.dropFirst()).map { abs($0 - $1) }.max() ?? 0
+        let bBackNeighborStep = abs(luma(boothPx, 183, 128) - luma(boothPx, 182, 128))
+        #expect(bMaxStep > 0.50 * bSpan && bMaxStep > 5.0 * bBackNeighborStep)
 
-        // 3. Cathedral (`26 x 44 x 23 m`) Perspective: far Left/Back corner (`x=-13, y=+22` -> `px = 128, py = 115`) melts across a wide multi-pixel ramp.
+        // 3. Cathedral (`26 x 44 x 23 m`) Perspective: far Left/Back corner (`x=-13, y=+22` -> `px = 128, py = 115`) gently blurs across multiple pixels.
         var cathedral = RoomDesign()
         cathedral.enabled = true; cathedral.width = 26; cathedral.length = 44; cathedral.height = 23
         let cathPx = try renderPixels(room: cathedral, matrix: persp)
@@ -150,14 +149,14 @@ import simd
         }.max() ?? 0
         #expect(cathMaxRGB > 30 && cathMaxRGB < 150)
 
-        let cathRow = (110...146).map { x in luma(cathPx, x, 115) }
+        let cathRow = (118...138).map { x in luma(cathPx, x, 115) }
         let cLeft = cathRow.first!, cBack = cathRow.last!
         let cSpan = cLeft - cBack
         #expect(cSpan > 6.0)
         let cMidCount = cathRow.filter { $0 > cBack + 0.15 * cSpan && $0 < cLeft - 0.15 * cSpan }.count
         let cMaxStep = zip(cathRow, cathRow.dropFirst()).map { abs($0 - $1) }.max() ?? 0
-        #expect(cMidCount >= 8)
-        #expect(cMaxStep < 0.35 * cSpan)
+        #expect(cMidCount >= 4)
+        #expect(cMaxStep < 0.40 * cSpan && (cMaxStep / cSpan) < (bMaxStep / bSpan))
 
         // 4. Same Cathedral Left/Back corner in Orthographic `Plan` projection (`orthoCorner`): crisp 1-pixel step between `px = 255` and `px = 256`!
         let orthoPx = try renderPixels(room: cathedral, matrix: orthoCorner)

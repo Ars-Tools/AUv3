@@ -202,11 +202,11 @@ fragment half4 stageRoomFragment(
     }
 
     if (!centerHit) {
-        // Fast skip for backdrop pixels well outside the cutaway room's CoC skirt.
+        // Fast skip for backdrop pixels well outside the cutaway room's CoC skirt (maxLens = 0.12 m).
         float3 safeC = select(centerDir, copysign(float3(1.0e-7f), centerDir), abs(centerDir) < 1.0e-7f);
         float3 invC = 1.0f / safeC;
-        float3 e0 = ((uni.roomMin.xyz - 1.5f) - eye) * invC;
-        float3 e1 = ((uni.roomMax.xyz + 1.5f) - eye) * invC;
+        float3 e0 = ((uni.roomMin.xyz - 0.60f) - eye) * invC;
+        float3 e1 = ((uni.roomMax.xyz + 0.60f) - eye) * invC;
         float3 eNear = min(e0, e1);
         float3 eFar  = max(e0, e1);
         float eIn  = max(0.0f, max(eNear.x, max(eNear.y, eNear.z)));
@@ -218,15 +218,17 @@ fragment half4 stageRoomFragment(
 
     float3 camFwd = float3(uni.camFwdXYAndPad.xy, uni.camUpAndFwdZ.w);
     float focusDist = uni.eyeAndFocusDist.w;
-    float zFwd = centerHit ? dot(pHit - eye, camFwd) : (dot(uni.stageCenter.xyz - eye, camFwd) + 3.0f);
+    float3 rSpan = uni.roomMax.xyz - uni.roomMin.xyz;
+    float missOffset = min(0.5f * max(rSpan.x, rSpan.y), 4.0f);
+    float zFwd = centerHit ? dot(pHit - eye, camFwd) : (dot(uni.stageCenter.xyz - eye, camFwd) + missOffset);
     float rawDelta = abs(zFwd - focusDist);
-    if (rawDelta <= 0.38f) {
+    if (rawDelta <= 1.80f) {
         return half4(half3(saturate(centerCol)), 1.0h);
     }
 
     float fwdProj = max(0.15f, dot(centerDir, camFwd));
     float3 focalPoint = eye + (focusDist / fwdProj) * centerDir;
-    float aperture = min(0.32f, lensRadius * smoothstep(0.38f, 1.10f, rawDelta));
+    float aperture = min(0.12f, lensRadius * smoothstep(1.80f, 5.50f, rawDelta));
 
     float ign = fract(52.9829189f * fract(dot(in.position.xy, float2(0.06711056f, 0.00583715f))));
     float phi0 = ign * 6.2831853f;
