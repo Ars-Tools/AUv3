@@ -305,7 +305,16 @@ public struct RecordingGeometry: Equatable, Sendable {
 
 /// Metal 4 stage pass renderer sharing the host's projection, MSAA, residency set, and depth attachment.
 public final class StageRenderer {
-    private static let uniformSlotStride = 512 // 0: float4x4 matrix (256B aligned), +256: float4 tint (256B aligned)
+    private static let uniformSlotStride = 512
+    private static let roomSubdivisions = 8
+
+    private struct StageLineUniforms {
+        var matrix: simd_float4x4
+        var eyeAndFocusDist: SIMD4<Float>
+        var focusCenterAndOrtho: SIMD4<Float>
+        var viewportAndCounts: SIMD4<Float>
+        var tint: SIMD4<Float>
+    }
 
     public let metal4: Metal4Context
     private let pipeline: any MTLRenderPipelineState
@@ -313,9 +322,9 @@ public final class StageRenderer {
     private let depth: any MTLDepthStencilState
     private let uniformBuffer: any MTLBuffer
     private let vertexTable: any MTL4ArgumentTable
-    private let fragmentTable: any MTL4ArgumentTable
     private var vertices: (any MTLBuffer)?
     private var vertexCount = 0
+    private var roomSegmentCount = 0
     private var gizmoVertices: (any MTLBuffer)?
     private var gizmoVertexCount = 0
     private var activeSlot = 0
@@ -330,12 +339,14 @@ public final class StageRenderer {
                 metal4.swapResident(old: oldGizmo, new: nil, retiringSlot: activeSlot)
                 vertices = nil
                 vertexCount = 0
+                roomSegmentCount = 0
                 gizmoVertices = nil
                 gizmoVertexCount = 0
                 return
             }
             let mesh = geometry.wireframe()
             vertexCount = mesh.vertices.count
+            roomSegmentCount = geometry.room.enabled ? 12 : 0
             let newVertices = mesh.vertices.withUnsafeBytes { bytes -> (any MTLBuffer)? in
                 guard !bytes.isEmpty, let data = bytes.baseAddress else { return nil }
                 return metal4.device.makeBuffer(bytes: data, length: bytes.count, options: .storageModeShared)
@@ -413,8 +424,8 @@ public final class StageRenderer {
             guard let library = Self.loadPackageLibrary(context: context, bundle: .module),
                   let linePSO = context.makeRenderPipeline(
                       library: library,
-                      vertex: "stageVertex",
-                      fragment: "stageColor",
+                      vertex: "stageRibbonVertex",
+                      fragment: "stageRibbonFragment",
                       pixelFormat: color,
                       sampleCount: sampleCount,
                       alphaBlend: true,
@@ -438,8 +449,7 @@ public final class StageRenderer {
                   length: Self.uniformSlotStride * context.slotCount,
                   options: .storageModeShared
               ),
-              let vTable = context.makeArgumentTable(maxBufferCount: 2),
-              let fTable = context.makeArgumentTable(maxBufferCount: 1) else {
+              let vTable = context.makeArgumentTable(maxBufferCount: 2) else {
             return nil
         }
 
@@ -450,7 +460,6 @@ public final class StageRenderer {
         self.depth = depth
         self.uniformBuffer = uBuf
         self.vertexTable = vTable
-        self.fragmentTable = fTable
     }
 
     @discardableResult
@@ -467,24 +476,49 @@ public final class StageRenderer {
         defer { encoder.endEncoding() }
 
         instrument.encodeInstrument(into: encoder, snapshot: snapshot, slot: slot, context: context)
-        guard let tint = recording?.tint else { return true }
+        guard let geometry = recording else { return true }
+
+        let m = context.projection.matrix
+        let focusCenter = SIMD3<Float>(geometry.layout.center) + SIMD3<Float>(0, 0, Float(geometry.plane))
+        let focusDist = simd_length(focusCenter - context.eye)
+        let isOrtho = simd_length(SIMD3<Float>(m.columns.0.w, m.columns.1.w, m.columns.2.w)) < 1.0e-4
+
+        let totalSegments = vertexCount / 2
+        let clampedRoomSegs = min(roomSegmentCount, totalSegments)
+        let otherSegments = max(0, totalSegments - clampedRoomSegs)
+        let instanceCount = clampedRoomSegs * Self.roomSubdivisions + otherSegments
+
+        let uniforms = StageLineUniforms(
+            matrix: m,
+            eyeAndFocusDist: SIMD4<Float>(context.eye.x, context.eye.y, context.eye.z, focusDist),
+            focusCenterAndOrtho: SIMD4<Float>(focusCenter.x, focusCenter.y, focusCenter.z, isOrtho ? 1.0 : 0.0),
+            viewportAndCounts: SIMD4<Float>(
+                Float(max(1.0, context.projection.size.width)),
+                Float(max(1.0, context.projection.size.height)),
+                Float(clampedRoomSegs),
+                Float(Self.roomSubdivisions)
+            ),
+            tint: geometry.tint
+        )
 
         let slotOffset = (slot % metal4.slotCount) * Self.uniformSlotStride
-        let raw = uniformBuffer.contents().advanced(by: slotOffset)
-        raw.storeBytes(of: context.projection.matrix, as: simd_float4x4.self)
-        raw.advanced(by: 256).storeBytes(of: tint, as: SIMD4<Float>.self)
+        uniformBuffer.contents().advanced(by: slotOffset).storeBytes(of: uniforms, as: StageLineUniforms.self)
 
         let gpuBase = uniformBuffer.gpuAddress + UInt64(slotOffset)
         encoder.setDepthStencilState(depth)
+        encoder.setCullMode(.none)
 
-        if let vertices, vertexCount > 0 {
+        if let vertices, instanceCount > 0 {
             vertexTable.setAddress(vertices.gpuAddress, index: 0)
             vertexTable.setAddress(gpuBase, index: 1)
-            fragmentTable.setAddress(gpuBase + 256, index: 0)
             encoder.setRenderPipelineState(pipeline)
             encoder.setArgumentTable(vertexTable, stages: .vertex)
-            encoder.setArgumentTable(fragmentTable, stages: .fragment)
-            encoder.drawPrimitives(primitiveType: .line, vertexStart: 0, vertexCount: vertexCount)
+            encoder.drawPrimitives(
+                primitiveType: .triangle,
+                vertexStart: 0,
+                vertexCount: 6,
+                instanceCount: instanceCount
+            )
         }
 
         if let gizmoVertices, gizmoVertexCount > 0 {

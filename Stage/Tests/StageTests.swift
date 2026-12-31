@@ -503,6 +503,90 @@ import UniformTypeIdentifiers
         })
         #expect(tex.width == 64 && tex.height == 64)
     }
+
+    @Test func stageRendererCathedralDepthOfFieldRibbonAndOrthographicSharpness() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let context = Metal4Context(device: device, slotCount: 2, label: "AUv3.Stage.DoFTest"),
+              let stage = StageRenderer(context: context, sampleCount: 1) else {
+            return
+        }
+        struct EmptyInstrument: InstrumentRenderer {
+            func encodeInstrument(into encoder: any MTL4RenderCommandEncoder, snapshot: Void, slot: Int, context: StageRenderContext) {}
+        }
+
+        let w = 128, h = 900
+        let eye = SIMD3<Float>(0, -4.0, 2.0)
+        let f: Float = 1.7320508
+        let zNear: Float = 0.2, zFar: Float = 120.0
+        let q = zFar / (zFar - zNear)
+        // Perspective camera at `eye = (0, -4, 2)` looking horizontally along `+Y`.
+        let persp = simd_float4x4(columns: (
+            SIMD4<Float>(f, 0, 0, 0),
+            SIMD4<Float>(0, 0, q, 1),
+            SIMD4<Float>(0, f, 0, 0),
+            SIMD4<Float>(0, -2.0 * f, q * (4.0 - zNear), 4.0)
+        ))
+        // Orthographic Plan projection covering [-30, +30] m in X and Y (`c.w == 1`).
+        let s: Float = 1.0 / 30.0
+        let ortho = simd_float4x4(columns: (
+            SIMD4<Float>(s, 0, 0, 0),
+            SIMD4<Float>(0, s, 0, 0),
+            SIMD4<Float>(0, 0, 0, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        ))
+
+        func renderColumnProfile(room: RoomDesign, matrix: simd_float4x4) throws -> [UInt8] {
+            stage.recording = RecordingGeometry(
+                layout: StageLayout(center: .zero),
+                room: room,
+                microphones: [],
+                tint: SIMD4<Float>(1, 1, 1, 1)
+            )
+            let tex = try #require(context.renderOffscreen(width: w, height: h) { slot, cmdBuf, target in
+                let pass = MTL4RenderPassDescriptor()
+                pass.colorAttachments[0].texture = target
+                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                pass.colorAttachments[0].loadAction = .clear
+                pass.colorAttachments[0].storeAction = .store
+                let proj = ViewportProjection(size: CGSize(width: w, height: h), matrix: matrix)
+                return stage.encode(
+                    into: cmdBuf, pass: pass, slot: slot,
+                    context: StageRenderContext(projection: proj, eye: eye),
+                    instrument: EmptyInstrument(), snapshot: ()
+                )
+            })
+            var pixels = [UInt8](repeating: 0, count: w * h * 4)
+            tex.getBytes(&pixels, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            let midX = w / 2
+            return (0..<h).map { y in pixels[(y * w + midX) * 4] } // Blue channel at center column
+        }
+
+        // 1. Small close room (`5 x 3 x 4 m`): back floor edge at `y = +1.5` is inside focus zone -> crisp & bright.
+        var booth = RoomDesign()
+        booth.enabled = true; booth.width = 5; booth.length = 3; booth.height = 4
+        let boothCol = try renderColumnProfile(room: booth, matrix: persp)
+        // Lower half of image (`y > h/2` corresponds to `ndc.y < 0` in Metal top-left texture coords) holds floor edge `z = 0`.
+        let boothFloorBand = Array(boothCol[(h / 2)..<h])
+        let boothPeak = boothFloorBand.max() ?? 0
+        let boothSpread = boothFloorBand.filter { $0 >= 8 }.count
+
+        // 2. Cathedral (`26 x 44 x 23 m`): far back floor edge at `y = +22.0` is rendered (unclipped) with wider, softer DoF bokeh.
+        var cathedral = RoomDesign()
+        cathedral.enabled = true; cathedral.width = 26; cathedral.length = 44; cathedral.height = 23
+        let cathCol = try renderColumnProfile(room: cathedral, matrix: persp)
+        let cathFloorBand = Array(cathCol[(h / 2)..<(h - 20)])
+        let cathPeak = cathFloorBand.max() ?? 0
+        let cathSpread = cathFloorBand.filter { $0 >= 8 }.count
+
+        #expect(boothPeak > 170)
+        #expect(cathPeak > 15 && cathPeak < boothPeak - 60)
+        #expect(cathSpread > boothSpread)
+
+        // 3. Same Cathedral in Orthographic `Plan` mode: DoF disabled -> far wall at `y = +22` stays crisp & bright.
+        let orthoCol = try renderColumnProfile(room: cathedral, matrix: ortho)
+        let orthoPeak = orthoCol.max() ?? 0
+        #expect(orthoPeak > 170)
+    }
 }
 
 @MainActor @Suite struct MicrophoneChannelStackTests {
