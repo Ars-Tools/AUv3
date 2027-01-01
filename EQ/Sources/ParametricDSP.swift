@@ -46,6 +46,9 @@ public enum ParametricFilterShape: Int, CaseIterable, Identifiable, Sendable {
 }
 
 public struct ParametricBand: Identifiable, Equatable, Sendable {
+    /// Supported parametric band frequency range [Hz] (`16 Hz` covers 32' pipe organ C0 at `16.35 Hz`).
+    public static let frequencyRangeHz: ClosedRange<Double> = 16.0...20_000.0
+
     public let id: Int
     public var isEnabled: Bool
     public var shape: ParametricFilterShape
@@ -64,7 +67,7 @@ public struct ParametricBand: Identifiable, Equatable, Sendable {
         self.id = id
         self.isEnabled = isEnabled
         self.shape = shape
-        self.frequencyHz = max(20.0, min(20_000.0, frequencyHz))
+        self.frequencyHz = max(Self.frequencyRangeHz.lowerBound, min(Self.frequencyRangeHz.upperBound, frequencyHz))
         self.gainDB = max(-24.0, min(24.0, gainDB))
         self.q = max(0.10, min(18.0, q))
     }
@@ -74,7 +77,7 @@ public struct ParametricBand: Identifiable, Equatable, Sendable {
             return .identity
         }
         let fs = max(8_000.0, sampleRate)
-        let w0 = max(0.0002, min(0.495, frequencyHz / fs))
+        let w0 = max(1.0e-5, min(0.495, frequencyHz / fs))
         let safeQ = max(0.10, min(18.0, q))
         let safeDB = max(-24.0, min(24.0, gainDB))
 
@@ -259,7 +262,7 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
             switch field {
             case 0: newVal = value >= 0.5 ? 1.0 : 0.0
             case 1: newVal = Double(max(0, min(ParametricFilterShape.allCases.count - 1, Int(value.rounded()))))
-            case 2: newVal = max(20.0, min(20_000.0, Double(value)))
+            case 2: newVal = max(ParametricBand.frequencyRangeHz.lowerBound, min(ParametricBand.frequencyRangeHz.upperBound, Double(value)))
             case 3: newVal = max(-24.0, min(24.0, Double(value)))
             case 4: newVal = max(0.10, min(18.0, Double(value)))
             default: return false
@@ -305,7 +308,9 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
         outputGainDB = 0.0
     }
 
-    public func responseCurveDB(frequenciesHz: [Double] = BiquadResponse.logFrequencies(count: 128)) -> [Double] {
+    public func responseCurveDB(
+        frequenciesHz: [Double] = BiquadResponse.logFrequencies(count: 128, rangeHz: ParametricBand.frequencyRangeHz)
+    ) -> [Double] {
         access(keyPath: \.bands)
         access(keyPath: \.outputGainDB)
         let sections = (0..<bandCount).map { i -> Model.Biquad in
@@ -359,9 +364,9 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
                 id: "band\(idx).freq",
                 name: "Band \(idx) Freq",
                 unit: .hertz,
-                range: 20.0...20_000.0,
+                range: ParametricBand.frequencyRangeHz,
                 defaultValue: b.frequencyHz,
-                mapping: .logarithmic(20.0...20_000.0)
+                mapping: .logarithmic(ParametricBand.frequencyRangeHz)
             ))
             list.append(ParameterDescriptor(
                 id: "band\(idx).gain",
@@ -426,7 +431,7 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
                 let raw = max(0, min(ParametricFilterShape.allCases.count - 1, Int(value.rounded())))
                 current[i].shape = ParametricFilterShape(rawValue: raw) ?? .peaking
             case "freq":
-                current[i].frequencyHz = max(20.0, min(20_000.0, value))
+                current[i].frequencyHz = max(ParametricBand.frequencyRangeHz.lowerBound, min(ParametricBand.frequencyRangeHz.upperBound, value))
             case "gain":
                 current[i].gainDB = max(-24.0, min(24.0, value))
             case "q":

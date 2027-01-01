@@ -180,12 +180,46 @@ import UniformTypeIdentifiers
 
     @Test func microphonePickupTraitsBatchGroupAndCodableRoundTrip() throws {
         // 1. Declarative MicrophonePickup traits & StageChannel.defaultPickups
-        #expect(MicrophonePickup.allCases == [.omni, .cardioid, .lowFrequency])
-        #expect(MicrophonePickup.omni.polarCardioidWeight == 0.0 && MicrophonePickup.cardioid.polarCardioidWeight == 1.0 && MicrophonePickup.lowFrequency.polarCardioidWeight == 0.0)
-        #expect(MicrophonePickup.omni.lowPassCutoffHz == nil && MicrophonePickup.cardioid.lowPassCutoffHz == nil && MicrophonePickup.lowFrequency.lowPassCutoffHz == 120.0)
-        #expect(MicrophonePickup.omni.participatesInArrayGroup && MicrophonePickup.cardioid.participatesInArrayGroup && !MicrophonePickup.lowFrequency.participatesInArrayGroup)
-        #expect(MicrophonePickup.omni.participatesInLinkedProcessing && MicrophonePickup.cardioid.participatesInLinkedProcessing && !MicrophonePickup.lowFrequency.participatesInLinkedProcessing)
-        #expect(!MicrophonePickup.omni.defaultsInsertChainToBypass && !MicrophonePickup.cardioid.defaultsInsertChainToBypass && MicrophonePickup.lowFrequency.defaultsInsertChainToBypass)
+        #expect(MicrophonePickup.allCases == [.omni, .subcardioid, .cardioid, .supercardioid, .hypercardioid, .figure8, .lowFrequency])
+        #expect(MicrophonePickup.omni.polarCardioidWeight == 0.0 && MicrophonePickup.subcardioid.polarCardioidWeight == 0.5 && MicrophonePickup.cardioid.polarCardioidWeight == 1.0 && MicrophonePickup.lowFrequency.polarCardioidWeight == 0.0)
+        #expect(MicrophonePickup.omni.polarPattern == 0.0)
+        #expect(MicrophonePickup.subcardioid.polarPattern == 0.25)
+        #expect(MicrophonePickup.cardioid.polarPattern == 0.5)
+        #expect(abs(MicrophonePickup.supercardioid.polarPattern - GA.Transducer3D.supercardioidPolarPattern) < 1e-15)
+        #expect(MicrophonePickup.hypercardioid.polarPattern == 0.75)
+        #expect(MicrophonePickup.figure8.polarPattern == 1.0)
+        #expect(MicrophonePickup.lowFrequency.polarPattern == 0.0)
+        for p in MicrophonePickup.allCases where p != .lowFrequency {
+            #expect(p.lowPassCutoffHz == nil)
+            #expect(p.participatesInArrayGroup)
+            #expect(p.participatesInLinkedProcessing)
+            #expect(!p.defaultsInsertChainToBypass)
+        }
+        #expect(MicrophonePickup.lowFrequency.lowPassCutoffHz == 120.0)
+        #expect(!MicrophonePickup.lowFrequency.participatesInArrayGroup)
+        #expect(!MicrophonePickup.lowFrequency.participatesInLinkedProcessing)
+        #expect(MicrophonePickup.lowFrequency.defaultsInsertChainToBypass)
+
+        // Exact GA.Transducer3D correspondence: G(theta) = (1 - p) + p * cos(theta)
+        let origin = SIMD3<Double>(0, 0, 0)
+        let axis = SIMD3<Double>(1, 0, 0)
+        #expect(MicrophonePickup.omni.transducer(position: origin, direction: axis) == GA.Transducer3D.omni(position: origin, direction: axis))
+        #expect(MicrophonePickup.subcardioid.transducer(position: origin, direction: axis) == GA.Transducer3D.subcardioid(position: origin, direction: axis))
+        #expect(MicrophonePickup.cardioid.transducer(position: origin, direction: axis) == GA.Transducer3D.cardioid(position: origin, direction: axis))
+        #expect(MicrophonePickup.supercardioid.transducer(position: origin, direction: axis) == GA.Transducer3D.supercardioid(position: origin, direction: axis))
+        #expect(MicrophonePickup.hypercardioid.transducer(position: origin, direction: axis) == GA.Transducer3D.hypercardioid(position: origin, direction: axis))
+        #expect(MicrophonePickup.figure8.transducer(position: origin, direction: axis) == GA.Transducer3D.figure8(position: origin, direction: axis))
+        let fig8 = MicrophonePickup.figure8.transducer(position: origin, direction: axis)
+        #expect(abs(fig8.gain(along: SIMD3(1, 0, 0)) - 1.0) < 1e-15)
+        #expect(abs(fig8.gain(along: SIMD3(0, 1, 0)) - 0.0) < 1e-15)
+        #expect(abs(fig8.gain(along: SIMD3(-1, 0, 0)) + 1.0) < 1e-15)
+
+        // Legacy and extended Codable raw values round-trip cleanly
+        let legacyPickupsJSON = #"["Omni","Cardioid","Low-Frequency"]"#.data(using: .utf8)!
+        #expect(try JSONDecoder().decode([MicrophonePickup].self, from: legacyPickupsJSON) == [.omni, .cardioid, .lowFrequency])
+        let extendedPickups: [MicrophonePickup] = [.subcardioid, .supercardioid, .hypercardioid, .figure8]
+        let extendedData = try JSONEncoder().encode(extendedPickups)
+        #expect(try JSONDecoder().decode([MicrophonePickup].self, from: extendedData) == extendedPickups)
 
         let surround = StageChannel.surround5_1()
         #expect(surround.defaultPickups == [.omni, .omni, .omni, .lowFrequency, .omni, .omni])
@@ -456,6 +490,81 @@ import UniformTypeIdentifiers
         #expect(microphoneReadParameterCallback(raw, 2_202, &outComp) && abs(outComp - 4.2) < 1e-4)
         #expect(!microphoneReadParameterCallback(raw, 999, &outEQ))
         microphoneResetCallback(raw)
+    }
+
+    @Test func configurableDCCutCutoffPreserves32FootPipeOrganSubBassAndSerializes() throws {
+        let sr = 48_000.0
+        let rack = MicrophoneRack(sampleRate: sr)
+        #expect(rack.dcCutCutoffHz == 8.0)
+        #expect(rack.captureState().dcCutCutoffHz == nil)
+
+        // Clamping to [1.5, 20.0] Hz
+        rack.dcCutCutoffHz = 0.1
+        #expect(rack.dcCutCutoffHz == 1.5)
+        rack.dcCutCutoffHz = 80.0
+        #expect(rack.dcCutCutoffHz == 20.0)
+
+        // 2.0 Hz DC cut strips DC bias while preserving 32' C0 (16.35 Hz) within < 0.05 dB
+        rack.dcCutCutoffHz = 2.0
+        rack.prepare(sampleRate: sr, maxChannels: 2, maxFrames: 2_048)
+        rack.bypassed = true
+
+        let frames = 96_000 // 2.0 s settle time for 2 Hz HPF
+        var lowL = [Float](repeating: 0, count: frames)
+        var lowR = [Float](repeating: 0, count: frames)
+        let fC0 = 16.351597831287414
+        for i in 0..<frames {
+            let s = Float(0.30 + 0.40 * sin(2.0 * .pi * fC0 * Double(i) / sr))
+            lowL[i] = s
+            lowR[i] = s
+        }
+        lowL.withUnsafeMutableBufferPointer { lb in
+            lowR.withUnsafeMutableBufferPointer { rb in
+                let ptrs = [lb.baseAddress!, rb.baseAddress!]
+                ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: frames) }
+            }
+        }
+        let tail = (frames - 16_384)..<frames
+        let lowMean = lowL[tail].reduce(0, +) / Float(tail.count)
+        let lowPeak = lowL[tail].reduce(Float(0)) { max($0, abs($1)) }
+        let lowGainDB = 20.0 * log10(Double(lowPeak) / 0.40)
+        #expect(abs(lowMean) < 0.015)
+        #expect(abs(lowGainDB) < 0.08)
+
+        // Live lock-free update to 18.0 Hz significantly attenuates 16.35 Hz (~ -3.9 dB)
+        rack.dcCutCutoffHz = 18.0
+        var hiL = [Float](repeating: 0, count: 48_000)
+        var hiR = [Float](repeating: 0, count: 48_000)
+        for i in 0..<48_000 {
+            let s = Float(0.40 * sin(2.0 * .pi * fC0 * Double(i) / sr))
+            hiL[i] = s
+            hiR[i] = s
+        }
+        hiL.withUnsafeMutableBufferPointer { lb in
+            hiR.withUnsafeMutableBufferPointer { rb in
+                let ptrs = [lb.baseAddress!, rb.baseAddress!]
+                ptrs.withUnsafeBufferPointer { rack.process(channels: $0, frameCount: 48_000) }
+            }
+        }
+        let hiPeak = hiL.suffix(12_000).reduce(Float(0)) { max($0, abs($1)) }
+        let hiGainDB = 20.0 * log10(Double(hiPeak) / 0.40)
+        #expect(hiGainDB < -3.0 && hiGainDB > -4.8)
+
+        // Codable round-trip + default reset
+        rack.dcCutCutoffHz = 3.0
+        let snap = rack.captureState()
+        #expect(snap.dcCutCutoffHz == 3.0)
+        let encoded = try JSONEncoder().encode(snap)
+        let restored = MicrophoneRack(sampleRate: sr)
+        restored.applyState(try JSONDecoder().decode(MicrophoneState.self, from: encoded))
+        #expect(restored.dcCutCutoffHz == 3.0)
+
+        restored.applyState(nil)
+        #expect(restored.dcCutCutoffHz == 8.0)
+
+        // Custom init cutoff
+        let organRack = MicrophoneRack(sampleRate: sr, dcCutCutoffHz: 2.5)
+        #expect(organRack.dcCutCutoffHz == 2.5)
     }
 }
 
@@ -812,5 +921,46 @@ import UniformTypeIdentifiers
         #expect(groupCalls == 2)
         #expect(inspectedIndex == nil)
         #expect(render(groupHandlesB, to: nil))
+    }
+
+    @Test func roomPanelStandardAndCathedralLimitsRenderWithoutClamping() {
+        #expect(RoomDimensionLimits.standard.width == 5.0...36.0)
+        #expect(RoomDimensionLimits.standard.length == 5.0...48.0)
+        #expect(RoomDimensionLimits.standard.height == 2.6...24.0)
+        #expect(RoomDimensionLimits.cathedral.width == 5.0...45.0)
+        #expect(RoomDimensionLimits.cathedral.length == 5.0...110.0)
+        #expect(RoomDimensionLimits.cathedral.height == 2.6...45.0)
+
+        // 1. Anechoic mode with default limits
+        var anechoic = RoomDesign()
+        let defaultPanel = RoomPanel(
+            draft: Binding(get: { anechoic }, set: { anechoic = $0 }),
+            applied: anechoic,
+            layout: StageLayout(center: .zero),
+            microphones: [SIMD3(-0.3, 0, 1.2), SIMD3(0.3, 0, 1.2)],
+            apply: { _ in },
+            close: {}
+        )
+        #expect(defaultPanel.limits == .standard)
+        #expect(render(defaultPanel.frame(width: 340, height: 480), to: nil))
+
+        // 2. Cathedral-scale enabled room (`42 × 95 × 38 m`) with `.cathedral` limits
+        var cathedral = RoomDesign()
+        cathedral.enabled = true
+        cathedral.width = 42.0
+        cathedral.length = 95.0
+        cathedral.height = 38.0
+        let cathedralPanel = RoomPanel(
+            draft: Binding(get: { cathedral }, set: { cathedral = $0 }),
+            applied: cathedral,
+            layout: StageLayout(center: .zero, footprints: [CGRect(x: -4, y: -2, width: 8, height: 3)]),
+            microphones: [SIMD3(-2.0, 12.0, 4.5), SIMD3(2.0, 12.0, 4.5)],
+            limits: .cathedral,
+            apply: { _ in },
+            close: {}
+        )
+        #expect(cathedralPanel.limits == .cathedral)
+        #expect(render(cathedralPanel.frame(width: 360, height: 640), to: nil))
+        #expect(cathedral.width == 42.0 && cathedral.length == 95.0 && cathedral.height == 38.0)
     }
 }

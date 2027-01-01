@@ -129,11 +129,14 @@ public struct MicrophoneChannelView: View {
 
             HStack(spacing: 6) {
                 if showsInputFilters {
+                    let cutoffText = rack.dcCutCutoffHz.rounded() == rack.dcCutCutoffHz
+                        ? String(format: "%.0f Hz", rack.dcCutCutoffHz)
+                        : String(format: "%.1f Hz", rack.dcCutCutoffHz)
                     TabButton(title: "DC Cut", isSelected: rack.dcCutEnabled) {
                         beginEdit()
                         rack.dcCutEnabled.toggle()
                     }
-                    .help("8 Hz Butterworth high-pass filter removing subsonic DC bias ahead of EQ and compression")
+                    .help("\(cutoffText) Butterworth high-pass filter removing subsonic DC bias ahead of EQ and compression")
                 }
 
                 TabButton(title: "Bypass All", isSelected: rack.bypassed) {

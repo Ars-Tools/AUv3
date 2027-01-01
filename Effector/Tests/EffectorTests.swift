@@ -69,6 +69,71 @@ struct EffectorTests {
         #expect(abs(gGainDB - 9.0) < 0.35)
     }
 
+    @Test("ParametricEQ 16 Hz Sub-Bass Floor for 32' Pipe Organ C0 (16.35 Hz) Across 48 kHz & 96 kHz")
+    @MainActor
+    func parametricEQSubBass16HzSupport() throws {
+        #expect(ParametricBand.frequencyRangeHz == 16.0...20_000.0)
+        let fC0 = 16.351597831287414
+
+        for sr in [48_000.0, 96_000.0] {
+            let peq = ParametricEQ(sampleRate: sr)
+            peq.prepare(sampleRate: sr, maxChannels: 2, maxFrames: 2_048)
+
+            // Verify AUParameter descriptor & fast RT clamping at 16 Hz
+            let freqDesc = try #require(peq.parameterDescriptors.first(where: { $0.id == "band1.freq" }))
+            #expect(freqDesc.range == 16.0...20_000.0)
+            let group = peq.makeAUParameterGroup(baseAddress: 1_000)
+            let tree = AUParameterTree.createTree(withChildren: [group])
+            let b1FreqParam = try #require(tree.parameter(withAddress: 1_003))
+            #expect(abs(Double(b1FreqParam.minValue) - 16.0) < 1e-6)
+
+            peq.setParameterValue(10.0, for: "band1.freq")
+            #expect(peq.bands[0].frequencyHz == 16.0)
+            peq.setParameterValue(fC0, for: "band1.freq")
+            #expect(abs(peq.bands[0].frequencyHz - fC0) < 1e-9)
+
+            // Configure +9 dB peaking bell centered on 32' C0 (16.35 Hz)
+            peq.bands[0].shape = .peaking
+            peq.bands[0].frequencyHz = fC0
+            peq.bands[0].gainDB = 9.0
+            peq.bands[0].q = 2.0
+
+            let analyticAtC0 = BiquadResponse.magnitudeDB(
+                sections: peq.bands.map { $0.makeBiquad(sampleRate: sr) },
+                frequenciesHz: [fC0],
+                sampleRate: sr
+            )[0]
+            #expect(abs(analyticAtC0 - 9.0) < 0.08)
+
+            // Verify default responseCurveDB() covers 16 Hz (index 0) and shows the boost near 16.35 Hz
+            let curve = peq.responseCurveDB()
+            #expect(curve.count == 128 && curve[0] > 8.5)
+
+            let frames = Int(sr * 1.5)
+            var left = (0..<frames).map { Float(0.15 * sin(2.0 * .pi * fC0 * Double($0) / sr)) }
+            var right = left
+            left.withUnsafeMutableBufferPointer { lb in
+                right.withUnsafeMutableBufferPointer { rb in
+                    peq.processStereo(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: frames)
+                }
+            }
+            let steady = left.suffix(Int(sr * 0.25))
+            let peakOut = steady.reduce(Float(0)) { max($0, abs($1)) }
+            let measuredDB = 20.0 * log10(Double(peakOut) / 0.15)
+            #expect(abs(measuredDB - 9.0) < 0.25)
+
+            if sr == 48_000.0 {
+                let renderer = ImageRenderer(
+                    content: ParametricEQView(eq: peq)
+                        .instrumentTheme(StudioDarkTheme())
+                        .frame(width: 680, height: 320)
+                )
+                renderer.scale = 1.0
+                #expect(renderer.cgImage != nil)
+            }
+        }
+    }
+
     @Test("Compressor Gain Reduction & Sidechain HPF") @MainActor
     func compressorGainReduction() {
         let sr = 48_000.0

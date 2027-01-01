@@ -2,54 +2,97 @@ import AVFoundation
 import AudioToolbox
 import CoreAudioTypes
 import Foundation
+import PSP
 import simd
 
 /// Acoustic, spatial-group, and channel-strip routing mode of an individual Stage microphone channel.
 public enum MicrophonePickup: String, Codable, CaseIterable, Identifiable, Sendable {
-    case omni         = "Omni"
-    case cardioid     = "Cardioid"
-    case lowFrequency = "Low-Frequency"
+    case omni          = "Omni"
+    case subcardioid   = "Subcardioid"
+    case cardioid      = "Cardioid"
+    case supercardioid = "Supercardioid"
+    case hypercardioid = "Hypercardioid"
+    case figure8       = "Figure-8"
+    case lowFrequency  = "Low-Frequency"
 
     public var id: String { rawValue }
     public var title: String { rawValue }
 
-    /// Directional room-reflection weight (`0.0` = pressure/omni, `1.0` = cardioid).
+    /// Exact 1st-order polar pattern weight `p ∈ [0, 1]` matching `MUTE.PSP.GA.Transducer3D`
+    /// (`G(θ) = (1 - p) + p * cos(θ)`):
+    /// - `.omni` / `.lowFrequency`: `0.0`
+    /// - `.subcardioid`: `0.25`
+    /// - `.cardioid`: `0.5`
+    /// - `.supercardioid`: `(3 - √3) / 2 ≈ 0.6339745962155614`
+    /// - `.hypercardioid`: `0.75`
+    /// - `.figure8`: `1.0`
+    public var polarPattern: Double {
+        switch self {
+        case .omni, .lowFrequency: return 0.0
+        case .subcardioid:         return 0.25
+        case .cardioid:            return 0.5
+        case .supercardioid:       return GA.Transducer3D.supercardioidPolarPattern
+        case .hypercardioid:       return 0.75
+        case .figure8:             return 1.0
+        }
+    }
+
+    /// Backward-compatible `[0, 1]` omni-to-cardioid weight matching `GA.Transducer3D.cardioid`
+    /// (`min(1.0, polarPattern * 2.0)`: `0.0` = omni, `0.5` = subcardioid, `1.0` = cardioid and tighter).
     public var polarCardioidWeight: Double {
         switch self {
         case .omni, .lowFrequency: return 0.0
-        case .cardioid:            return 1.0
+        case .subcardioid:         return 0.5
+        case .cardioid, .supercardioid, .hypercardioid, .figure8:
+            return 1.0
         }
+    }
+
+    /// Build a `MUTE.PSP.GA.Transducer3D` with this pickup's exact 1st-order `polarPattern`.
+    public func transducer(
+        position: SIMD3<Double>,
+        direction: SIMD3<Double> = .zero
+    ) -> GA.Transducer3D {
+        GA.Transducer3D(position: position, direction: direction, polarPattern: polarPattern)
     }
 
     /// Built-in low-pass cutoff [Hz] (`120.0` for `.lowFrequency`, `nil` for full-range).
     public var lowPassCutoffHz: Double? {
         switch self {
-        case .omni, .cardioid: return nil
-        case .lowFrequency:    return 120.0
+        case .omni, .subcardioid, .cardioid, .supercardioid, .hypercardioid, .figure8:
+            return nil
+        case .lowFrequency:
+            return 120.0
         }
     }
 
     /// Whether this pickup participates in `"All Mics"` array centroid, group move/rotate, and `"All Mics"` batch actions.
     public var participatesInArrayGroup: Bool {
         switch self {
-        case .omni, .cardioid: return true
-        case .lowFrequency:    return false
+        case .omni, .subcardioid, .cardioid, .supercardioid, .hypercardioid, .figure8:
+            return true
+        case .lowFrequency:
+            return false
         }
     }
 
     /// Whether this pickup joins `Link Processing` (`true`) or owns an isolated independent channel strip (`false`).
     public var participatesInLinkedProcessing: Bool {
         switch self {
-        case .omni, .cardioid: return true
-        case .lowFrequency:    return false
+        case .omni, .subcardioid, .cardioid, .supercardioid, .hypercardioid, .figure8:
+            return true
+        case .lowFrequency:
+            return false
         }
     }
 
     /// Whether switching a channel into this pickup mode resets its insert EQ & Compressor to `Bypass` by default.
     public var defaultsInsertChainToBypass: Bool {
         switch self {
-        case .omni, .cardioid: return false
-        case .lowFrequency:    return true
+        case .omni, .subcardioid, .cardioid, .supercardioid, .hypercardioid, .figure8:
+            return false
+        case .lowFrequency:
+            return true
         }
     }
 }

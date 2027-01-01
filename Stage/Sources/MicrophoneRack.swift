@@ -39,6 +39,8 @@ public struct MicrophoneState: Codable, Equatable, Sendable {
     public var independent: [[SingleEffectState]]?
     public var gainsDB: [Double]?
     public var dcCutEnabled: Bool?
+    /// Explicit DC-cut high-pass cutoff [Hz] (`nil` defaults to `MicrophoneRack.defaultDCCutCutoffHz` = `8.0 Hz`).
+    public var dcCutCutoffHz: Double?
     /// Explicit per-channel pickup modes (`nil` when no explicit override was set, allowing host layout fallback).
     public var pickups: [MicrophonePickup]?
     /// Explicit per-channel LFE bitmask override (`nil` when no explicit override was set, allowing host layout fallback).
@@ -53,6 +55,7 @@ public struct MicrophoneState: Codable, Equatable, Sendable {
         independent: [[SingleEffectState]]? = nil,
         gainsDB: [Double]? = nil,
         dcCutEnabled: Bool? = nil,
+        dcCutCutoffHz: Double? = nil,
         pickups: [MicrophonePickup]? = nil,
         lfeChannelMask: UInt32? = nil,
         isLinked: Bool? = nil,
@@ -64,6 +67,7 @@ public struct MicrophoneState: Codable, Equatable, Sendable {
         self.independent = independent
         self.gainsDB = gainsDB
         self.dcCutEnabled = dcCutEnabled
+        self.dcCutCutoffHz = dcCutCutoffHz
         self.pickups = pickups
         self.lfeChannelMask = lfeChannelMask
         self.isLinked = isLinked
@@ -365,9 +369,26 @@ public final class MicrophoneRack: @unchecked Sendable {
     public var bypassed = false {
         didSet { bypassedRT.write(bypassed) }
     }
-    /// Removes subsonic/DC bias (`8 Hz` 2nd-order Butterworth HPF) ahead of EQ and compression.
+    /// Default DC-cut HPF cutoff frequency [Hz] (`8.0 Hz`).
+    public static let defaultDCCutCutoffHz: Double = StageInputFilterBank.dcCutoffHz
+    /// Allowed DC-cut HPF cutoff range [Hz] (`1.5...20.0 Hz`).
+    public static let dcCutCutoffRangeHz: ClosedRange<Double> = StageInputFilterBank.dcCutoffRangeHz
+
+    /// Removes subsonic/DC bias (2nd-order Butterworth HPF at `dcCutCutoffHz`, default `8.0 Hz`) ahead of EQ and compression.
     public var dcCutEnabled = true {
         didSet { inputFilter.setDCCutEnabled(dcCutEnabled) }
+    }
+    /// Configurable cutoff frequency [Hz] of the 2nd-order Butterworth DC-cut HPF (`1.5...20.0 Hz`, default `8.0 Hz`).
+    /// Use `2.0...4.0 Hz` (or `dcCutEnabled = false`) when preserving 32' pipe organ fundamentals (`16.35 Hz`).
+    public var dcCutCutoffHz: Double = StageInputFilterBank.dcCutoffHz {
+        didSet {
+            let clamped = StageInputFilterBank.clampDCCutoff(dcCutCutoffHz)
+            if clamped != dcCutCutoffHz {
+                dcCutCutoffHz = clamped
+                return
+            }
+            inputFilter.setDCCutoffHz(clamped)
+        }
     }
 
     /// Per-channel pickup assignments (`0..<strips.count`), declaratively driving acoustic weights, 120 Hz LPF, `"All"` array exclusion, and strip isolation.
@@ -393,8 +414,9 @@ public final class MicrophoneRack: @unchecked Sendable {
     @ObservationIgnored private let inputFilter: StageInputFilterBank
     @ObservationIgnored package var lastInputFilterActiveChannels: Int { inputFilter.lastActiveChannelCount }
 
-    public init(sampleRate: Double = 48_000) {
+    public init(sampleRate: Double = 48_000, dcCutCutoffHz: Double = MicrophoneRack.defaultDCCutCutoffHz) {
         let cap = GA.MIMORoomProcessor.maxReceivers
+        let clampedDC = StageInputFilterBank.clampDCCutoff(dcCutCutoffHz)
         // Strip 0 processes linked group mics: its analyzer averages per-mic power spectra.
         storageStrips = (0..<cap).map {
             MicrophoneStrip(
@@ -407,7 +429,8 @@ public final class MicrophoneRack: @unchecked Sendable {
         pickups = [MicrophonePickup](repeating: .omni, count: cap)
         hardwarePickups = [MicrophonePickup](repeating: .omni, count: cap)
         nonLFEPtrsMem = Autorelease.Memory(byteCount: cap * MemoryLayout<UnsafeMutablePointer<Float>>.stride)
-        inputFilter = StageInputFilterBank(sampleRate: sampleRate, maxChannels: cap)
+        inputFilter = StageInputFilterBank(sampleRate: sampleRate, maxChannels: cap, dcCutoffHz: clampedDC)
+        self.dcCutCutoffHz = clampedDC
     }
 
     /// Flushes pending RT AUParameter change notifications to `@Observable` subscribers on non-RT access.
@@ -804,6 +827,7 @@ public final class MicrophoneRack: @unchecked Sendable {
             masterBypassed: bypassed,
             modules: strips[0].capture(),
             dcCutEnabled: dcCutEnabled,
+            dcCutCutoffHz: dcCutCutoffHz == Self.defaultDCCutCutoffHz ? nil : dcCutCutoffHz,
             pickups: hasExplicitPickups ? pickups : nil,
             lfeChannelMask: hasExplicitPickups ? lowPassChannelMask : nil,
             isLinked: linked,
@@ -873,5 +897,6 @@ public final class MicrophoneRack: @unchecked Sendable {
         linked = resolvedLinked
         bypassed = state?.masterBypassed ?? false
         dcCutEnabled = state?.dcCutEnabled ?? true
+        dcCutCutoffHz = state?.dcCutCutoffHz ?? Self.defaultDCCutCutoffHz
     }
 }

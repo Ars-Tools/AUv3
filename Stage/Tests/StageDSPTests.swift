@@ -138,7 +138,11 @@ import simd
         microphoneParameterCallback(raw, 1_000, 0.0)
         #expect(rack.parametricEQ.isBypassed == false)
 
-        // 3. Mid-buffer RT event `eqBand1Gain (1_004) = +12.0 dB` updates `rack.parametricEQ.bands[0].gainDB`
+        // 3. Mid-buffer RT event `eqBand1Gain (1_004) = +12.0 dB` and `eqBand1Freq (1_003) = 16.35 Hz` (32' C0)
+        microphoneParameterCallback(raw, 1_003, 10.0)
+        #expect(abs(rack.parametricEQ.bands[0].frequencyHz - 16.0) < 1e-5)
+        microphoneParameterCallback(raw, 1_003, 16.35)
+        #expect(abs(rack.parametricEQ.bands[0].frequencyHz - 16.35) < 1e-4)
         microphoneParameterCallback(raw, 1_004, 12.0)
         #expect(abs(rack.parametricEQ.bands[0].gainDB - 12.0) < 1e-5)
 

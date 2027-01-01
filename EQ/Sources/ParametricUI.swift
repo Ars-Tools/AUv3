@@ -66,7 +66,7 @@ public struct ParametricEQView: View {
                     let _ = timeline.date
                     let specDB = eq.spectrumTap.computeLogSpectrumDB(
                         columns: 160,
-                        freqRange: 20.0...20_000.0,
+                        freqRange: ParametricBand.frequencyRangeHz,
                         sampleRate: eq.sampleRate,
                         smoothing: 0.68
                     )
@@ -91,7 +91,7 @@ public struct ParametricEQView: View {
                                 for handle in updated {
                                     guard let index = bands.firstIndex(where: { $0.id == handle.id }) else { continue }
                                     bands[index].isEnabled = handle.isEnabled
-                                    bands[index].frequencyHz = max(20, min(20_000, handle.frequencyHz))
+                                    bands[index].frequencyHz = max(ParametricBand.frequencyRangeHz.lowerBound, min(ParametricBand.frequencyRangeHz.upperBound, handle.frequencyHz))
                                     if bands[index].shape.usesGainDB {
                                         bands[index].gainDB = max(-24, min(24, handle.gainDB))
                                     }
@@ -100,7 +100,7 @@ public struct ParametricEQView: View {
                             }
                         ),
                         dbRange: -18.0...18.0,
-                        freqRange: 20.0...20_000.0,
+                        freqRange: ParametricBand.frequencyRangeHz,
                         spectrumCurveDB: specDB,
                         spectrumDBRange: -84.0 ... -3.0,
                         isSpectrumActive: !effectivelyBypassed,
@@ -167,7 +167,7 @@ public struct ParametricEQView: View {
                                     get: { eq.bands[safeIdx].frequencyHz },
                                     set: { eq.bands[safeIdx].frequencyHz = $0 }
                                 ),
-                                mapping: .logarithmic(20.0...20_000.0),
+                                mapping: .logarithmic(ParametricBand.frequencyRangeHz),
                                 defaultValue: 1_000.0,
                                 valueString: b.frequencyHz >= 1_000
                                     ? String(format: "%.2f kHz", b.frequencyHz * 0.001)

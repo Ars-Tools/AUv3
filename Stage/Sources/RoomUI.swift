@@ -14,6 +14,37 @@ public struct StageLayout: Equatable, Sendable {
     }
 }
 
+/// Configurable room dimension slider bounds [m] for `RoomPanel`.
+public struct RoomDimensionLimits: Equatable, Sendable {
+    public var width: ClosedRange<Double>
+    public var length: ClosedRange<Double>
+    public var height: ClosedRange<Double>
+
+    public init(
+        width: ClosedRange<Double>,
+        length: ClosedRange<Double>,
+        height: ClosedRange<Double>
+    ) {
+        self.width = width
+        self.length = length
+        self.height = height
+    }
+
+    /// Standard recital / concert-hall slider bounds (`5...36 m` W × `5...48 m` L × `2.6...24 m` H).
+    public static let standard = RoomDimensionLimits(
+        width: 5.0...36.0,
+        length: 5.0...48.0,
+        height: 2.6...24.0
+    )
+
+    /// Extended church & cathedral nave/vault slider bounds (`5...45 m` W × `5...110 m` L × `2.6...45 m` H).
+    public static let cathedral = RoomDimensionLimits(
+        width: 5.0...45.0,
+        length: 5.0...110.0,
+        height: 2.6...45.0
+    )
+}
+
 public struct RoomPanel: View {
     @Environment(\.instrumentTheme) private var theme
     @Binding private var draft: RoomDesign
@@ -21,17 +52,20 @@ public struct RoomPanel: View {
     private let layout: StageLayout
     private let microphones: [SIMD3<Double>]
     private let tint: ((Int, Int) -> Color)?
+    public let limits: RoomDimensionLimits
     private let apply: (RoomDesign) -> Void
     private let close: () -> Void
 
     public init(draft: Binding<RoomDesign>, applied: RoomDesign, layout: StageLayout,
                 microphones: [SIMD3<Double>], tint: ((Int, Int) -> Color)? = nil,
+                limits: RoomDimensionLimits = .standard,
                 apply: @escaping (RoomDesign) -> Void, close: @escaping () -> Void) {
         _draft = draft
         self.applied = applied
         self.layout = layout
         self.microphones = microphones
         self.tint = tint
+        self.limits = limits
         self.apply = apply
         self.close = close
     }
@@ -66,7 +100,7 @@ public struct RoomPanel: View {
                         .disabled(draft == applied)
                 }
             } else {
-                Text("Room reflections are off. Select a room to hear the piano in a space.")
+                Text("Room reflections are off. Select a room to hear the instrument in a space.")
                     .font(.system(.callout, design: theme.surface.labelFontDesign)).foregroundStyle(theme.surface.secondaryText).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -90,9 +124,9 @@ public struct RoomPanel: View {
                     Text(String(format: "%.0f m³", r.width * r.length * r.height)).font(.system(.callout, design: theme.surface.labelFontDesign))
                 }.monospacedDigit()
             }
-            dimension("Width", $draft.width, 5...36)
-            dimension("Length", $draft.length, 5...48)
-            dimension("Height", $draft.height, 2.6...24)
+            dimension("Width", $draft.width, limits.width)
+            dimension("Length", $draft.length, limits.length)
+            dimension("Height", $draft.height, limits.height)
             Divider()
             Text("Surface absorption").font(.system(.headline, design: theme.surface.headerFontDesign))
             surface("Walls", $draft.walls)

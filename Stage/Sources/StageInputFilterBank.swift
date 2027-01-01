@@ -12,15 +12,18 @@ import Synchronization
 
 /// Multi-channel `Float64` input conditioning filter bank (`MUTE.FSP` + C11 Direct-Form I `/ a0`-last)
 /// placed ahead of microphone strip Gain, Parametric EQ, and Compressor:
-/// - Section 0: 2nd-order Butterworth DC-cut high-pass (`8 Hz`, $Q = 1/\sqrt{2}$) across active channels when `dcCutEnabled` is true.
+/// - Section 0: 2nd-order Butterworth DC-cut high-pass (configurable `1.5...20.0 Hz`, default `8.0 Hz`, $Q = 1/\sqrt{2}$) across active channels when `dcCutEnabled` is true.
 /// - Sections 1–2: 4th-order Linkwitz–Riley subwoofer low-pass (`120 Hz`, two cascaded Butterworth sections, $-6.02\text{ dB}$ @ 120 Hz) unconditionally active on every channel marked in `lfeChannelMask`.
 final class StageInputFilterBank: @unchecked Sendable {
     static let dcCutoffHz: Double = 8.0
+    static let dcCutoffRangeHz: ClosedRange<Double> = 1.5...20.0
     static let lfeCutoffHz: Double = 120.0
     private static let sectionCount: Int = 3
 
+    private let controlLock = Mutex<Void>(())
     private var capacity: Int
     private var sampleRate: Double
+    private var configuredDCCutoffHz: Double
     private var statesMem: Autorelease.Memory
     private let coeffsMailbox: TripleBufferMailbox<efx_biquad_coeff_t> // [0] = dc, [1..2] = lfe LR4
     private var activeCoeffs: (dc: efx_biquad_coeff_t, lfe0: efx_biquad_coeff_t, lfe1: efx_biquad_coeff_t)
@@ -32,24 +35,32 @@ final class StageInputFilterBank: @unchecked Sendable {
     private let resetRequested = Atomic<Bool>(true)
     package private(set) var lastActiveChannelCount: Int = 0
 
-    init(sampleRate: Double, maxChannels: Int) {
+    init(sampleRate: Double, maxChannels: Int, dcCutoffHz: Double = StageInputFilterBank.dcCutoffHz) {
         let chCap = max(1, maxChannels)
         let fs = max(8_000.0, sampleRate)
+        let dcHz = Self.clampDCCutoff(dcCutoffHz)
         self.capacity = chCap
         self.sampleRate = fs
+        self.configuredDCCutoffHz = dcHz
         self.statesMem = Autorelease.Memory(repeating: efx_biquad_df1_t(), count: chCap * Self.sectionCount)
 
-        let computed = Self.computeCoefficients(sampleRate: fs)
+        let computed = Self.computeCoefficients(sampleRate: fs, dcCutoffHz: dcHz)
         self.activeCoeffs = computed
         self.coeffsMailbox = TripleBufferMailbox([computed.dc, computed.lfe0, computed.lfe1])
     }
 
+    static func clampDCCutoff(_ hz: Double) -> Double {
+        let v = hz.isFinite ? hz : dcCutoffHz
+        return min(dcCutoffRangeHz.upperBound, max(dcCutoffRangeHz.lowerBound, v))
+    }
+
     private static func computeCoefficients(
-        sampleRate: Double
+        sampleRate: Double,
+        dcCutoffHz: Double
     ) -> (dc: efx_biquad_coeff_t, lfe0: efx_biquad_coeff_t, lfe1: efx_biquad_coeff_t) {
         let fs = max(8_000.0, sampleRate)
         let dcSec = Model.Cascade.butterworthHPF(
-            ω₀: min(dcCutoffHz, 0.40 * fs) / fs,
+            ω₀: min(clampDCCutoff(dcCutoffHz), 0.40 * fs) / fs,
             order: 2
         )
         let lfeSec = Model.Cascade.linkwitzRileyLPF(
@@ -66,26 +77,43 @@ final class StageInputFilterBank: @unchecked Sendable {
     func prepare(sampleRate: Double, maxChannels: Int) {
         let chCap = max(1, maxChannels)
         let fs = max(8_000.0, sampleRate)
-        self.sampleRate = fs
-        let computed = Self.computeCoefficients(sampleRate: fs)
-        coeffsMailbox.write { dst in
-            dst[0] = computed.dc
-            dst[1] = computed.lfe0
-            dst[2] = computed.lfe1
+        controlLock.withLock { _ in
+            self.sampleRate = fs
+            let computed = Self.computeCoefficients(sampleRate: fs, dcCutoffHz: configuredDCCutoffHz)
+            coeffsMailbox.write { dst in
+                dst[0] = computed.dc
+                dst[1] = computed.lfe0
+                dst[2] = computed.lfe1
+            }
+            if chCap > capacity {
+                capacity = chCap
+                statesMem = Autorelease.Memory(repeating: efx_biquad_df1_t(), count: chCap * Self.sectionCount)
+            } else {
+                capacity = chCap
+                efx_biquad_states_reset(
+                    statesMem.assumingMemoryBound(to: efx_biquad_df1_t.self),
+                    Int32(capacity * Self.sectionCount)
+                )
+            }
+            started = false
+            wasBypassed = true
+            resetRequested.store(true, ordering: .releasing)
         }
-        if chCap > capacity {
-            capacity = chCap
-            statesMem = Autorelease.Memory(repeating: efx_biquad_df1_t(), count: chCap * Self.sectionCount)
-        } else {
-            capacity = chCap
-            efx_biquad_states_reset(
-                statesMem.assumingMemoryBound(to: efx_biquad_df1_t.self),
-                Int32(capacity * Self.sectionCount)
-            )
+    }
+
+    /// Updates the DC-cut HPF cutoff frequency (`1.5...20.0 Hz`) off the audio thread and stages new coefficients lock-free.
+    func setDCCutoffHz(_ hz: Double) {
+        let clamped = Self.clampDCCutoff(hz)
+        controlLock.withLock { _ in
+            guard configuredDCCutoffHz != clamped else { return }
+            configuredDCCutoffHz = clamped
+            let computed = Self.computeCoefficients(sampleRate: sampleRate, dcCutoffHz: clamped)
+            coeffsMailbox.write { dst in
+                dst[0] = computed.dc
+                dst[1] = computed.lfe0
+                dst[2] = computed.lfe1
+            }
         }
-        started = false
-        wasBypassed = true
-        resetRequested.store(true, ordering: .releasing)
     }
 
     func requestReset() {
