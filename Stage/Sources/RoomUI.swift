@@ -45,7 +45,84 @@ public struct RoomDimensionLimits: Equatable, Sendable {
     )
 }
 
+@MainActor
+final class RoomAutoApplier {
+    static let defaultDelay: Duration = .milliseconds(200)
+
+    private var task: Task<Void, Never>?
+    private var lastDispatched: RoomDesign?
+    let delay: Duration
+
+    var hasPendingTask: Bool { task != nil }
+
+    init(delay: Duration = RoomAutoApplier.defaultDelay) {
+        self.delay = delay
+    }
+
+    func syncApplied(_ applied: RoomDesign) {
+        lastDispatched = applied
+    }
+
+    func applyPreset(
+        _ design: RoomDesign,
+        draft: Binding<RoomDesign>,
+        apply: (RoomDesign) -> Void
+    ) {
+        task?.cancel()
+        task = nil
+        lastDispatched = design
+        draft.wrappedValue = design
+        apply(design)
+    }
+
+    func schedule(
+        candidate: RoomDesign,
+        applied: RoomDesign,
+        apply: @escaping @MainActor (RoomDesign) -> Void
+    ) {
+        task?.cancel()
+        task = nil
+        let baseline = lastDispatched ?? applied
+        guard candidate != baseline else { return }
+        let wait = delay
+        task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: wait)
+            guard let self, !Task.isCancelled else { return }
+            self.task = nil
+            let latestBaseline = self.lastDispatched ?? applied
+            guard candidate != latestBaseline else { return }
+            self.lastDispatched = candidate
+            apply(candidate)
+        }
+    }
+
+    func flushIfPending(
+        current: RoomDesign,
+        applied: RoomDesign,
+        apply: (RoomDesign) -> Void
+    ) {
+        guard task != nil else { return }
+        task?.cancel()
+        task = nil
+        let baseline = lastDispatched ?? applied
+        guard current != baseline else { return }
+        lastDispatched = current
+        apply(current)
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+
+    func waitForPendingForTesting() async {
+        await task?.value
+    }
+}
+
 public struct RoomPanel: View {
+    public static let autoApplyDebounce: Duration = RoomAutoApplier.defaultDelay
+
     @Environment(\.instrumentTheme) private var theme
     @Binding private var draft: RoomDesign
     private let applied: RoomDesign
@@ -55,6 +132,7 @@ public struct RoomPanel: View {
     public let limits: RoomDimensionLimits
     private let apply: (RoomDesign) -> Void
     private let close: () -> Void
+    @State private var autoApplier = RoomAutoApplier()
 
     public init(draft: Binding<RoomDesign>, applied: RoomDesign, layout: StageLayout,
                 microphones: [SIMD3<Double>], tint: ((Int, Int) -> Color)? = nil,
@@ -70,7 +148,17 @@ public struct RoomPanel: View {
         self.close = close
     }
 
+    func selectPreset(_ design: RoomDesign) {
+        autoApplier.applyPreset(design, draft: $draft, apply: apply)
+    }
+
+    func closePanel() {
+        autoApplier.flushIfPending(current: draft, applied: applied, apply: apply)
+        close()
+    }
+
     public var body: some View {
+        let commit = apply
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Room").font(.system(size: 18, weight: .semibold, design: theme.surface.headerFontDesign))
@@ -78,26 +166,21 @@ public struct RoomPanel: View {
                 Menu {
                     ForEach(RoomDesign.presets.indices, id: \.self) { i in
                         let preset = RoomDesign.presets[i]
-                        Button(preset.name) { apply(preset.design) }
+                        Button(preset.name) {
+                            selectPreset(preset.design)
+                        }
                     }
                 } label: {
                     MenuLabel(draft.name).frame(width: 164)
                 }.buttonStyle(.plain)
                 PushButton("", icon: "xmark") {
-                    draft = applied
-                    close()
+                    closePanel()
                 }.accessibilityLabel("Close room")
             }
             if draft.enabled {
                 ViewThatFits(in: .vertical) {
                     settings.fixedSize(horizontal: false, vertical: true)
                     ScrollView { settings }
-                }
-                HStack {
-                    PushButton("Anechoic") { apply(.init()) }
-                    Spacer()
-                    PushButton("Apply", icon: "checkmark") { apply(draft) }
-                        .disabled(draft == applied)
                 }
             } else {
                 Text("Room reflections are off. Select a room to hear the instrument in a space.")
@@ -108,6 +191,20 @@ public struct RoomPanel: View {
         .padding(14)
         .background(theme.surface.panelBottom, in: RoundedRectangle(cornerRadius: theme.surface.panelCornerRadius))
         .overlay(RoundedRectangle(cornerRadius: theme.surface.panelCornerRadius).strokeBorder(theme.surface.borderHairline.opacity(0.6)))
+        .onAppear {
+            autoApplier.syncApplied(applied)
+        }
+        .onChange(of: applied) { _, newApplied in
+            autoApplier.syncApplied(newApplied)
+        }
+        .onChange(of: draft) { _, newDraft in
+            autoApplier.schedule(candidate: newDraft, applied: applied) { design in
+                commit(design)
+            }
+        }
+        .onDisappear {
+            autoApplier.cancel()
+        }
     }
 
     private var settings: some View {

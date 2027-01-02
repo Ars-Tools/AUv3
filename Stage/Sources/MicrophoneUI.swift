@@ -1,6 +1,7 @@
 import Controls
 import Dynamics
 import EQ
+import Effector
 import Panels
 import Style
 import SwiftUI
@@ -294,17 +295,39 @@ public struct MicrophoneChannelView: View {
 
     // MARK: Independent channels, all visible
 
-    @ViewBuilder private func stacked(selected i: Int) -> some View {
+    func resetCurrentModule() {
+        let i = min(count - 1, max(0, selected))
+        let strip = rack.strip(forChannel: i)
         if isCompressor {
-            scrollingWhenNeeded {
-                VStack(spacing: 6) {
-                    ForEach(0..<count, id: \.self) { index in
-                        compressorRow(index, isSelected: index == i)
+            strip.compressor.resetDefaults()
+        } else {
+            strip.eq.resetDefaults()
+        }
+    }
+
+    @ViewBuilder private func stacked(selected i: Int) -> some View {
+        let selectedStrip = rack.strip(forChannel: i)
+        if isCompressor {
+            VStack(spacing: 8) {
+                Panel {
+                    EffectHeaderBar(
+                        title: "Comp · \(micLabel(i))",
+                        isBypassed: Bindable(selectedStrip.compressor).isBypassed,
+                        accent: channelColor(i),
+                        accentRole: .tertiary,
+                        onReset: { resetCurrentModule() }
+                    )
+                }
+                .id(i)
+                scrollingWhenNeeded {
+                    VStack(spacing: 6) {
+                        ForEach(0..<count, id: \.self) { index in
+                            compressorRow(index, isSelected: index == i)
+                        }
                     }
                 }
             }
         } else {
-            let selectedStrip = rack.strip(forChannel: i)
             let overlays = (0..<count).filter { $0 != i }.map { index in
                 let st = rack.strip(forChannel: index)
                 return BodeOverlayCurve(id: index, curveDB: st.eq.responseCurveDB(),

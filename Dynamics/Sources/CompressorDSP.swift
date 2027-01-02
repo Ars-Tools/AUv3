@@ -384,14 +384,14 @@ public final class Compressor: EffectProcessor, @unchecked Sendable {
 
     public func parameterValue(for id: String) -> Double {
         switch id {
-        case "threshold":    return rtScalars[0].read()
-        case "ratio":        return rtScalars[1].read()
-        case "knee":         return rtScalars[2].read()
-        case "attack":       return rtScalars[3].read()
-        case "release":      return rtScalars[4].read()
-        case "sidechainHPF": return rtScalars[5].read()
-        case "makeup":       return rtScalars[6].read()
-        case "mix":          return rtScalars[7].read()
+        case "threshold":    return thresholdDB
+        case "ratio":        return ratio
+        case "knee":         return kneeDB
+        case "attack":       return attackMs
+        case "release":      return releaseMs
+        case "sidechainHPF": return sidechainHPFHz
+        case "makeup":       return makeupDB
+        case "mix":          return mixPercent
         default:             return 0.0
         }
     }

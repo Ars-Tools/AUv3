@@ -396,18 +396,19 @@ public final class ParametricEQ: EffectProcessor, @unchecked Sendable {
     }
 
     public func parameterValue(for id: String) -> Double {
-        if id == "outputGain" { return rtOutputGainDB.read() }
-        for i in 0..<bandCount {
+        if id == "outputGain" { return outputGainDB }
+        let current = bands
+        for i in current.indices {
             let prefix = "band\(i + 1)."
             guard id.hasPrefix(prefix) else { continue }
             let field = id.dropFirst(prefix.count)
-            let base = i * 5
+            let b = current[i]
             switch field {
-            case "enabled": return rtBandScalars[base + 0].read() >= 0.5 ? 1.0 : 0.0
-            case "shape":   return rtBandScalars[base + 1].read()
-            case "freq":    return rtBandScalars[base + 2].read()
-            case "gain":    return rtBandScalars[base + 3].read()
-            case "q":       return rtBandScalars[base + 4].read()
+            case "enabled": return b.isEnabled ? 1.0 : 0.0
+            case "shape":   return Double(b.shape.rawValue)
+            case "freq":    return b.frequencyHz
+            case "gain":    return b.gainDB
+            case "q":       return b.q
             default:        break
             }
         }

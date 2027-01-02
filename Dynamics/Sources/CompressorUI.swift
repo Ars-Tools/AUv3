@@ -43,6 +43,7 @@ public struct CompressorView: View {
     @Bindable public var compressor: Compressor
     public var accent: Color?
     public var meter: CompressorMeterStyle
+    public var title: String?
     @Environment(\.instrumentTheme) private var theme
     @State private var meterSource: CompressorMeterSource = .gainReduction
 
@@ -61,10 +62,11 @@ public struct CompressorView: View {
         }
     }
 
-    public init(compressor: Compressor, accent: Color? = nil, meter: CompressorMeterStyle = .vu) {
+    public init(compressor: Compressor, accent: Color? = nil, meter: CompressorMeterStyle = .vu, title: String? = nil) {
         self.compressor = compressor
         self.accent = accent
         self.meter = meter
+        self.title = title
     }
 
     private var knobSize: CGFloat {
@@ -107,7 +109,7 @@ public struct CompressorView: View {
         Panel {
             VStack(alignment: .leading, spacing: 10) {
                 EffectHeaderBar(
-                    title: compressor.effectName,
+                    title: title ?? compressor.effectName,
                     isBypassed: $compressor.isBypassed,
                     accent: accent,
                     accentRole: .tertiary,
